@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+logs/
+*.log
+*.log.old
+.env
+*.csv
+sim_data/
+*_last_good_status.json
+line4_backtest.csv

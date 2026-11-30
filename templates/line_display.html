@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{{ line_name }} Pass Rate Monitor</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}?v={{ asset_version }}"/>
+</head>
+<body>
+<div class="page">
+  <div class="top-accent"></div>
+  <header class="header">
+    <div>
+      <div class="title">{{ line_name }} Pass Rate Monitor</div>
+      <div class="subtitle">Screw1 · Screw2 · Six Screws — fasten pass rate &amp; screw-bit health</div>
+    </div>
+    <div class="clock"><div class="clock-time" id="clockTime">--:--:--</div><div class="clock-date" id="clockDate"></div></div>
+  </header>
+
+  <nav class="tabbar">
+    <button class="tabbtn active" data-view="lineView" onclick="switchView('lineView',this)">Line Status</button>
+    <button class="tabbtn" data-view="methodView" onclick="switchView('methodView',this)">Bit Prediction Method</button>
+    <button class="tabbtn" data-view="torqueView" onclick="switchView('torqueView',this)">Six-Screw Torque Detail</button>
+    <button class="tabbtn" data-view="engView" onclick="switchView('engView',this)">Engineering Analysis</button>
+  </nav>
+
+  <!-- ================= Line status ================= -->
+  <section class="view-panel active" id="lineView">
+    <div class="snapshot-banner" id="snapshotBanner"></div>
+    <div class="overall" id="overallStatus">LOADING…</div>
+    <div class="machine-grid" id="machineGrid"></div>
+    <div class="section-title">Screw Bit Health</div>
+    <div class="machine-grid bit-grid" id="bitGrid"></div>
+    <div id="latestProduction"></div>
+  </section>
+
+  <!-- ================= Bit prediction method ================= -->
+  <section class="view-panel" id="methodView">
+    <div class="explanation-page">
+      <div class="explanation-hero">
+        <div class="explanation-title">How the bit-life prediction works</div>
+        <div class="explanation-subtitle">Each screwdriver (電批) is predicted on its own, from its daily NG rate since its bit was installed. Pick a machine and a driver to see its data.</div>
+        <div class="machine-picker" id="machinePicker"></div>
+        <div class="machine-picker" id="driverPicker"></div>
+        <div class="method-selection" id="methodSelection"></div>
+        <div class="method-kpis" id="methodKpis"></div>
+      </div>
+
+      <div class="explanation-grid">
+        <div class="explanation-card">
+          <span class="step-number">1</span>
+          <div class="step-title">Daily production</div>
+          <div class="step-copy">Tightens and NG screws for this driver on each production day since the bit change. Rework re-hits on already-tight screws and angle-only positions are removed first.</div>
+          <div class="plot-shell"><div class="plot-title">Daily tightens vs NG screws</div><canvas class="plot-canvas" id="dailyCountPlot"></canvas></div>
+        </div>
+        <div class="explanation-card">
+          <span class="step-number">2</span>
+          <div class="step-title">Daily NG rate</div>
+          <div class="step-copy">NG screws ÷ tightens for each day. The red dashed line is this driver's replacement threshold.</div>
+          <div class="formula-box">daily NG rate = daily NG / daily tightens × 100%</div>
+          <div class="plot-shell"><div class="plot-title">Daily NG rate</div><canvas class="plot-canvas" id="dailyNgRatePlot"></canvas></div>
+        </div>
+        <div class="explanation-card">
+          <span class="step-number">3</span>
+          <div class="step-title">Average torque</div>
+          <div class="step-copy">Shown for context. A slow drift in torque can appear before the NG rate rises.</div>
+          <div class="plot-shell"><div class="plot-title">Daily average torque</div><canvas class="plot-canvas" id="dailyTorquePlot"></canvas></div>
+        </div>
+        <div class="explanation-card">
+          <span class="step-number">4</span>
+          <div class="step-title">3-day smoothing</div>
+          <div class="step-copy">One bad day should not drive the prediction, so NG is pooled over the last three production days, weighted by screw count.</div>
+          <div class="formula-box">smoothed NG = Σ NG (last 3 days) / Σ tightens (last 3 days) × 100%</div>
+          <div class="plot-shell"><div class="plot-title">Raw vs smoothed NG rate</div><canvas class="plot-canvas" id="smoothingPlot"></canvas></div>
+        </div>
+        <div class="explanation-card full">
+          <span class="step-number">5</span>
+          <div class="step-title">Trend vs cumulative screws</div>
+          <div class="step-copy">A straight line is fitted through the smoothed NG rate against the number of screws the bit has tightened. Where the line reaches the replacement threshold is the estimated bit life.</div>
+          <div class="formula-box">smoothed NG = intercept + slope × cumulative count  →  life = (threshold − intercept) / slope</div>
+          <div class="plot-shell"><div class="plot-title">Regression on cumulative running count</div><canvas class="plot-canvas" id="regressionPlot"></canvas></div>
+          <div class="explanation-note" id="regressionNote"></div>
+        </div>
+        <div class="explanation-card">
+          <span class="step-number">6</span>
+          <div class="step-title">Remaining life</div>
+          <div class="step-copy">Estimated life minus screws already tightened. The replacement date uses this driver's pace over the last 14 calendar days.</div>
+          <div class="plot-shell"><div class="plot-title">Used vs remaining</div><canvas class="plot-canvas" id="remainingLifePlot"></canvas></div>
+        </div>
+        <div class="explanation-card">
+          <span class="step-number">7</span>
+          <div class="step-title">Confidence</div>
+          <div class="step-copy">How much the model can be trusted: history length (25), R² fit (55) and an upward trend (20). Life and date alerts need enough confidence; NG-rate alerts do not.</div>
+          <div class="plot-shell"><div class="plot-title">Confidence components</div><canvas class="plot-canvas" id="confidencePlot"></canvas></div>
+        </div>
+        <div class="explanation-card full">
+          <span class="step-number">8</span>
+          <div class="step-title">Alert rules for this driver</div>
+          <div id="thresholdTable"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= Six-Screw torque detail ================= -->
+  <section class="view-panel" id="torqueView">
+    <div class="torque-detail-card">
+      <div class="torque-detail-head">
+        <div><div class="torque-detail-title">Six-Screw Torque Detail</div><div class="torque-detail-sub" id="torqueDetailSub">Loading torque values…</div></div>
+        <button class="tabbtn" onclick="loadTorqueDetail()">Refresh Torque</button>
+      </div>
+      <div id="torqueDetailContent"></div>
+    </div>
+  </section>
+
+  <!-- ================= Engineering analysis ================= -->
+  <section class="view-panel" id="engView">
+    <div class="eng-toolbar">
+      <div>
+        <div class="eng-card-title">Engineering Analysis</div>
+        <div class="eng-card-sub" id="engSub">Pick a production day.</div>
+      </div>
+      <div class="eng-controls">
+        <label>Date <input type="date" id="engDate"/></label>
+        <button class="tabbtn" onclick="loadEngineering()">Load</button>
+      </div>
+    </div>
+    <div class="eng-warning" id="engWarning"></div>
+
+    <div class="eng-card">
+      <div class="eng-card-title">Daily KPIs</div>
+      <div class="eng-kpis" id="engKpis"></div>
+    </div>
+
+    <div class="eng-card">
+      <div class="eng-card-title">Hourly NG rate by machine</div>
+      <div class="plot-shell"><canvas class="plot-canvas" id="engHourlyPlot"></canvas></div>
+    </div>
+
+    <div class="eng-grid">
+      <div class="eng-card">
+        <div class="eng-card-title">Top NG positions (whole line)</div>
+        <div class="eng-card-sub">Click a row to see its torque by board.</div>
+        <div id="engTopScrews"></div>
+      </div>
+      <div class="eng-card">
+        <div class="eng-card-title">Board SN lookup</div>
+        <div class="eng-search">
+          <input id="engBoardInput" placeholder="Board SN" onkeydown="if(event.key==='Enter')searchBoard()"/>
+          <select id="engBoardDays">
+            <option value="1">Selected day</option>
+            <option value="3">Last 3 days</option>
+            <option value="7" selected>Last 7 days</option>
+            <option value="14">Last 14 days</option>
+          </select>
+          <button class="tabbtn" onclick="searchBoard()">Search</button>
+        </div>
+        <div id="engBoardResult"></div>
+      </div>
+    </div>
+
+    <div class="eng-card">
+      <div class="eng-card-head">
+        <div><div class="eng-card-title">Per-position detail</div><div class="eng-card-sub">Click a position for its torque by board.</div></div>
+        <div class="machine-picker" id="engMachinePicker"></div>
+      </div>
+      <div id="engPerScrew"></div>
+      <div id="engTorque"></div>
+    </div>
+
+    <div class="eng-card">
+      <div class="eng-card-title" id="engHeatTitle">NG rate heatmap</div>
+      <div id="engHeatmap"></div>
+    </div>
+
+    <div class="eng-card">
+      <div class="eng-card-title">NG boards</div>
+      <div class="eng-card-sub">Click a board to look it up.</div>
+      <div id="engNgBoards"></div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span id="lastUpdated">Last updated: —</span>
+    <span>{{ line_name }} · {{ machine_count }} machines · auto-refresh every 30 s</span>
+  </footer>
+</div>
+<script src="{{ url_for('static', filename='dashboard.js') }}?v={{ asset_version }}"></script>
+</body>
+</html>
