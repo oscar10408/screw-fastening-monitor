@@ -1,55 +1,67 @@
 """
-Replay downloaded Line 4 CSV files through the REAL data path, on your own computer.
+Replay downloaded Line 3 CSV files through the REAL data path, on your own computer.
 
-    CSV folders ──> the 3 real Line 4 client readers ──HTTP──> app.py (dashboard)
-                    client_reader_L4screw1.py    (PC1, Screw1)
-                    client_reader_L4screw2.py    (PC2, Screw2)
-                    client_reader_L4sixscrew.py  (PC3, Six Screws)
+    CSV folders ──> the 5 real Line 3 client readers ──HTTP──> app.py (dashboard)
+                    client_reader_L3screw1.py  (PC1, Screw1)
+                    client_reader_L3screw2.py  (PC2, Screw2)
+                    client_reader_L3cobot1.py  (PC3, Cobot1)
+                    client_reader_L3cobot2.py  (PC4, Cobot2)
+                    client_reader_L3cobot3.py  (PC5, Cobot3)
 
 Nothing is faked: each machine's own client_reader code reads the CSVs and
 serves them over HTTP, and the dashboard calls them exactly like on the line.
 Only the CSV location (machine D: drive -> your folder) and the IPs
-(machine -> 127.0.0.1) are changed. Line 4 settings in app.py are used as-is
-(index_base, exclude_screws, six-screw labels, thresholds).
+(machine -> 127.0.0.1) are changed. Line 3 settings in app.py are used as-is
+(index_base, exclude_screws, Cobot1/2 輪數 2 only, Screw2 程序號 1 only,
+thresholds, labels).
 
 Expected folder layouts (the same as on each machine):
 
     Screw1 / Screw2  (the "CSVFile" folder)
-        CSVFile\\2026-09-01\\2026-09-01.csv
-        CSVFile\\2026-09-02\\2026-09-02.csv  ...
+        CSVFile\\2026-07-01\\2026-07-01.csv
+        CSVFile\\2026-07-02\\2026-07-02.csv  ...
 
-    Six Screws  (the "SixScrewProgram" folder, flat)
-        2026_09_01.csv
-        2026_09_23.csv
-        2026_09_23_1.csv   (split files are merged by the reader)  ...
+    Cobot1 / Cobot2 / Cobot3  (the "Cobot*Program" folder, flat)
+        2026_07_01.csv
+        2026_07_02.csv
+        2026_07_02_1.csv   (split files are merged by the reader)  ...
 
 Put this file in the dashboard folder, next to app.py. The client readers
 can be next to it or in its client_reader\\ sub-folder. Then:
 
-    python run_line4_replay.py --screw1 "C:\\...\\Screw1\\CSVFile"
+    python run_line3_replay.py --screw1 "C:\\...\\Screw1\\CSVFile"
                                --screw2 "C:\\...\\Screw2\\CSVFile"
-                               --sixscrew "C:\\...\\CSVFile-SixScrew"
+                               --cobot1 "C:\\...\\CSVFile-Cobot1"
+                               --cobot2 "C:\\...\\CSVFile-Cobot2"
+                               --cobot3 "C:\\...\\CSVFile-Cobot3"
 
 A machine can be left out: it then shows as "DATA CONNECTION ISSUE",
 exactly as an offline machine would on the line.
 
 Options:
-    --port 5054               dashboard port (not 5044/5045: those are the live dashboards)
+    --port 5055               dashboard port
+    --bit-changes FILE        per-driver changes from a JSON file instead of app.py
     --bit-start 2026-09-01    "go-live" day: drivers WITHOUT their own bit change in
                               app.py start their history here. Default: first CSV day.
     --ignore-bit-changes      also ignore the per-driver changes in app.py
-    --bit-changes FILE        per-driver changes from a JSON file instead of app.py
+                              (every bit starts at --bit-start)
     --backtest                no web page: for every recorded bit change,
                               print what the dashboard predicted on each of
                               the 30 days before it, compared with the real
-                              change, and save line4_backtest.csv. Then exit.
+                              change, and save line3_backtest.csv. Then exit.
     --backtest-days 30        how many days before each change to show
+
+Bit changes recorded in app.py BIT_CHANGE_DATES (or --bit-changes) are kept. For each viewed ?date= the dashboard uses the
+bit that was on the machine that day, so a date before a change shows the
+prediction made with the OLD bit (back-test: compare its "Replace" date
+with the real change).
 
 Open the address printed on screen (it includes ?date=<last CSV day>).
 Stop with Ctrl+C.
 """
 import argparse
 import importlib.util
+import json
 import logging
 import os
 import re
@@ -63,11 +75,16 @@ from werkzeug.serving import make_server
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-parser = argparse.ArgumentParser(description="Replay Line 4 CSVs into the Line 4 dashboard")
+parser = argparse.ArgumentParser(description="Replay Line 3 CSVs into the Line 3 dashboard")
 parser.add_argument("--screw1", help="Screw1 CSVFile folder (date sub-folders)")
 parser.add_argument("--screw2", help="Screw2 CSVFile folder (date sub-folders)")
-parser.add_argument("--sixscrew", help="Six Screws folder (flat YYYY_MM_DD.csv files)")
-parser.add_argument("--port", type=int, default=5054, help="dashboard port")
+parser.add_argument("--cobot1", help="Cobot1 folder (flat YYYY_MM_DD.csv files)")
+parser.add_argument("--cobot2", help="Cobot2 folder (flat YYYY_MM_DD.csv files)")
+parser.add_argument("--cobot3", help="Cobot3 folder (flat YYYY_MM_DD.csv files)")
+parser.add_argument("--port", type=int, default=5055, help="dashboard port")
+parser.add_argument("--bit-changes",
+                    help='JSON file {"PC1": {"2": ["YYYY-MM-DD HH:MM:SS", ...]}, ...} used INSTEAD of '
+                         'the per-driver changes in app.py (simulate.py writes one)')
 parser.add_argument("--bit-start", help="go-live date YYYY-MM-DD for drivers without their own bit change (default: first CSV day)")
 parser.add_argument("--backtest", action="store_true",
                     help="print predicted vs real bit change for every recorded change, then exit")
@@ -75,25 +92,25 @@ parser.add_argument("--backtest-days", type=int, default=30,
                     help="days before each change to show in --backtest (default 30)")
 parser.add_argument("--ignore-bit-changes", action="store_true",
                     help="ignore the per-driver bit changes in app.py BIT_CHANGE_DATES")
-parser.add_argument("--bit-changes",
-                    help='JSON file {"PC1": {"1": ["YYYY-MM-DD HH:MM:SS", ...]}, ...} used INSTEAD of '
-                         'the per-driver changes in app.py (simulate.py writes one)')
 args = parser.parse_args()
 
 # pc_key, client reader file, local client port, CSV folder, folder layout
-# Ports 24xxx on purpose (not the real 9001/9101): a second program bound to the
-# same port would make the dashboard silently read ANOTHER line's data.
+# Ports 23xxx on purpose: the Line 4 replay uses 19001/19002/19101. On Windows
+# a second program can bind the same port, and the dashboard then silently
+# reads the OTHER line's data.
 MACHINES = [
-    ("PC1", "client_reader_L4screw1.py", 24001, args.screw1, "dated"),
-    ("PC2", "client_reader_L4screw2.py", 24002, args.screw2, "dated"),
-    ("PC3", "client_reader_L4sixscrew.py", 24101, args.sixscrew, "flat"),
+    ("PC1", "client_reader_L3screw1.py", 23001, args.screw1, "dated"),
+    ("PC2", "client_reader_L3screw2.py", 23002, args.screw2, "dated"),
+    ("PC3", "client_reader_L3cobot1.py", 23101, args.cobot1, "flat"),
+    ("PC4", "client_reader_L3cobot2.py", 23102, args.cobot2, "flat"),
+    ("PC5", "client_reader_L3cobot3.py", 23103, args.cobot3, "flat"),
 ]
 ACTIVE = [m for m in MACHINES if m[3]]
 if not ACTIVE:
-    sys.exit("Give at least one folder, e.g. --sixscrew \"C:\\...\\CSVFile-SixScrew\"  (see python run_line4_replay.py -h)")
+    sys.exit("Give at least one folder, e.g. --cobot1 \"C:\\...\\CSVFile-Cobot1\"  (see python run_line3_replay.py -h)")
 
 _RE_DATED_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_RE_FLAT_FILE = re.compile(r"^(\d{4})_(\d{2})_(\d{2})\.csv$")  # main day files; the Six Screws reader adds the _1 split files
+_RE_FLAT_FILE = re.compile(r"^(\d{4})_(\d{2})_(\d{2})\.csv$")  # main day files; the Cobot readers add the _1 split files
 
 
 def csv_days(folder: str, layout: str) -> list[str]:
@@ -130,7 +147,7 @@ def load_client(pc_key: str, filename: str, folder: str, layout: str):
         # Replace only that lookup; date folder, row repair and JSON run unchanged.
         module.csv_roots = lambda: [Path(folder)]
     else:
-        # The Six Screws reader uses the module-level CSV_DIR at every request.
+        # Cobot readers use the module-level CSV_DIR at every request.
         module.CSV_DIR = folder
     module.PC_NAME = pc_key
     return module
@@ -149,7 +166,7 @@ def start_server(flask_app, port: int):
     return server
 
 
-# 0) ports must be free: another replay (e.g. Line 3) still running would
+# 0) ports must be free: another replay (e.g. Line 4) still running would
 #    otherwise answer instead of these readers.
 busy = [p for p in [m[2] for m in MACHINES] + [args.port] if port_in_use(p)]
 if busy:
@@ -188,8 +205,7 @@ dash.REQUEST_TIMEOUT_SECONDS = 5
 bit_start = dash.normalize_to_dash_date(args.bit_start) if args.bit_start else first_day
 dash.DEFAULT_BIT_CHANGE_DATE = bit_start
 if args.bit_changes:
-    import json as _json
-    recorded = _json.loads(Path(args.bit_changes).read_text(encoding="utf-8"))
+    recorded = json.loads(Path(args.bit_changes).read_text(encoding="utf-8"))
 else:
     recorded = {} if args.ignore_bit_changes else {
         pc_key: {drv: value for drv, value in (dash.BIT_CHANGE_DATES.get(pc_key) or {}).items()
@@ -199,7 +215,9 @@ else:
 # "default" -> replay go-live day; recorded per-driver changes stay as in app.py.
 dash.BIT_CHANGE_DATES = {pc_key: {"default": bit_start, **recorded.get(pc_key, {})}
                          for pc_key, *_ in MACHINES}
-dash.PUBLIC_SNAPSHOT_FILE = HERE / "line4_REPLAY_last_good_status.json"
+dash.PUBLIC_SNAPSHOT_FILE = HERE / "line3_REPLAY_last_good_status.json"
+dash.STATUS_LOG_FILE = HERE / "line3_REPLAY_status_log.json"
+dash.BIT_CHANGES_FILE = None   # replay uses the settings above, not bit_changes.json
 
 
 def warm_up():
@@ -270,7 +288,7 @@ def run_backtest():
                         "risk_level": b.get("risk_level", ""),
                     })
     if out_rows:
-        path = HERE / "line4_backtest.csv"
+        path = HERE / "line3_backtest.csv"
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = _csv.DictWriter(f, fieldnames=list(out_rows[0]))
             w.writeheader()
@@ -291,7 +309,7 @@ if args.backtest:
 
 
 print("=" * 72)
-print(" Line 4 CSV replay -> Line 4 dashboard")
+print(" Line 3 CSV replay -> Line 3 dashboard")
 for pc_key, filename, port, folder, layout in MACHINES:
     pc = dash.PC_BY_KEY[pc_key]
     if not folder:
@@ -316,11 +334,12 @@ for pc_key, *_ in MACHINES:
                  if min(dash._parse_bit_change(v)[0] for v in dash._bit_change_values(value)) > last_day
                  else ""))
 print(f" Open               : http://127.0.0.1:{args.port}/?date={last_day}")
+print(f"                      as the TV looked at a moment: /?date={last_day}&time=14:30")
 print("                      (change ?date= to view another day)")
 print(" Stop               : Ctrl+C")
 print("=" * 72)
 
-print(" Loading history in the background (about 1 minute for 3 months x 3 machines)...")
+print(" Loading history in the background (about 1 minute for 3 months x 5 machines)...")
 threading.Thread(target=warm_up, daemon=True).start()
 
 try:

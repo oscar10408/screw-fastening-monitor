@@ -1,12 +1,16 @@
-/* Line 4 Pass Rate Monitor front-end (3 machines: Screw1, Screw2, Six Screws).
- * Loaded by templates/line_display.html. No external libraries:
- * every chart is drawn on <canvas>, so the page works on the offline line network.
+/* Line 3 monitor front-end (Screw1, Screw2, Cobot1-3).
+ * Loaded by templates/line_display.html after static/scene.js.
+ * No external libraries: charts are SVG or <canvas>, fonts are in static/fonts,
+ * so the page works on the offline line network.
+ *
+ * URL options (review a past day or a replay):
+ *   ?date=2026-11-03              that production day (07:00 -> 07:00 next day)
+ *   ?date=2026-11-03&time=14:32   as the TV looked at 14:32
+ *   &shift=2                      open on that shift
  */
 const el={
-  torqueDetailSub:document.getElementById('torqueDetailSub'),torqueDetailContent:document.getElementById('torqueDetailContent'),
-  clockTime:document.getElementById('clockTime'),clockDate:document.getElementById('clockDate'),
-  overallStatus:document.getElementById('overallStatus'),machineGrid:document.getElementById('machineGrid'),
-  bitGrid:document.getElementById('bitGrid'),latestProduction:document.getElementById('latestProduction'),
+  clockTime:document.getElementById('clockTime'),clockTime2:document.getElementById('clockTime2'),clockDate:document.getElementById('clockDate'),
+  overallStatus:document.getElementById('overallStatus'),bitGrid:document.getElementById('bitGrid'),
   snapshotBanner:document.getElementById('snapshotBanner'),lastUpdated:document.getElementById('lastUpdated'),
   machinePicker:document.getElementById('machinePicker'),driverPicker:document.getElementById('driverPicker'),methodSelection:document.getElementById('methodSelection'),methodKpis:document.getElementById('methodKpis'),
   thresholdTable:document.getElementById('thresholdTable'),regressionNote:document.getElementById('regressionNote')
@@ -16,13 +20,43 @@ let selectedBitPc=null;
 let selectedDriverId=null;
 
 function esc(v){return String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')}
-// Optional fixed production day from the URL, e.g. /?date=2026-06-17
-// (review a past day, or replay old CSVs). Without it the page follows today.
-const FIXED_DATE=(()=>{const q=new URLSearchParams(location.search).get('date')||'';return /^\d{4}-\d{2}-\d{2}$/.test(q)?q:null})();
+const _q=new URLSearchParams(location.search);
+let FIXED_DATE=(()=>{const q=_q.get('date')||'';return /^\d{4}-\d{2}-\d{2}$/.test(q)?q:null})();
+let FIXED_TIME=(()=>{const q=_q.get('time')||'';return FIXED_DATE&&/^\d{1,2}:\d{2}$/.test(q)?q:null})();
+// Shift shown on the TV: the current one, unless a pill was clicked (or ?shift=).
+// A past day without ?time= opens on Shift 1.
+// A clicked shift is also kept in this browser for SHIFT_PICK_MINUTES, so it
+// survives a page reload (e.g. a kiosk / AutoHotkey that reopens the page and
+// does not allow ?shift= in the address). After that the TV returns to the
+// current shift by itself.
+const SHIFT_PICK_MINUTES=10;
+const SHIFT_PICK_KEY='lineMonitor.shiftPick';
+function savedShift(){
+  try{
+    const v=JSON.parse(localStorage.getItem(SHIFT_PICK_KEY)||'null');
+    if(v&&v.no&&v.until>Date.now())return Number(v.no);
+    localStorage.removeItem(SHIFT_PICK_KEY);
+  }catch(_){}
+  return null;
+}
+function saveShift(no){
+  try{
+    if(no)localStorage.setItem(SHIFT_PICK_KEY,JSON.stringify({no,until:Date.now()+SHIFT_PICK_MINUTES*60000}));
+    else localStorage.removeItem(SHIFT_PICK_KEY);
+  }catch(_){}
+}
+let chosenShift=(()=>{const q=_q.get('shift');if(/^[1-9]$/.test(q||''))return Number(q);if(FIXED_DATE)return FIXED_TIME?null:1;return savedShift()})();
 function localDate(){if(FIXED_DATE)return FIXED_DATE;const n=new Date();return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}-${String(n.getDate()).padStart(2,'0')}`}
-if(FIXED_DATE){const sub=document.querySelector('.subtitle');if(sub)sub.textContent=`Viewing production day ${FIXED_DATE} (fixed by URL) · remove ?date= to return to today`;}
 function clamp(v){return Math.max(0,Math.min(100,Number(v||0)))}
-function clock(){const n=new Date();el.clockTime.textContent=n.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});el.clockDate.textContent=n.toLocaleDateString([],{weekday:'long',year:'numeric',month:'short',day:'numeric'})}
+function clock(){
+  const n=new Date();
+  const p=latestData&&latestData.production;
+  // Review / replay: the TV clock shows the moment being viewed.
+  const t=FIXED_DATE&&p?p.now.slice(11,16):n.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false});
+  el.clockTime.textContent=t;
+  el.clockTime2.textContent=n.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  el.clockDate.textContent=n.toLocaleDateString([],{weekday:'long',year:'numeric',month:'short',day:'numeric'});
+}
 function label(l){
   if(l==='normal')return 'Normal';
   if(l==='watch')return 'Watch';
@@ -32,8 +66,295 @@ function label(l){
   return 'Offline';
 }
 
-/* ---------------- Machine cards ---------------- */
-function machineCard(m){const p=clamp(m.fasten_pass_rate);const hist=m.is_historical?`<div class="history-banner">No production data today. Showing data from ${esc(m.display_date)}.</div>`:'';const reasons=(m.alert_reasons||[]).length?`<div class="reason-box"><div class="reason-title">Why this alert appears</div><ul class="reason-list">${m.alert_reasons.map(x=>`<li>${esc(x)}</li>`).join('')}</ul></div>`:'';const note=m.show_action_note?`<div class="action-note">If corrective action is taken (for example, changing the screw bit), please contact the Automation Team.</div>`:'';const torqueKpi=`<div class="kpi"><div class="kpi-label">Avg Torque</div><div class="kpi-value">${m.avg_torque_today==null?'—':Number(m.avg_torque_today).toFixed(2)}</div></div>`;const kpiClass='kpi-strip four';return `<article class="machine-card ${esc(m.level)}"><div class="card-inner"><div class="card-head"><div><div class="machine-name">${esc(m.machine)}</div><div class="data-window">Data date: ${esc(m.display_date)}<br/>Status: ${esc(m.status)}</div></div><div class="status-chip ${esc(m.level)}">${label(m.level)}</div></div><div class="card-body"><div><div class="pass-label">Production Summary</div><div class="pass-caption">${Number(m.ng_screws_today||0).toLocaleString()} NG screws out of ${Number(m.tighten_total_today||0).toLocaleString()} tightens</div><div class="progress-track"><div class="progress-fill" style="width:${p}%"></div></div><div class="${kpiClass}"><div class="kpi"><div class="kpi-label">Boards</div><div class="kpi-value">${Number(m.board_total_today||0).toLocaleString()}</div></div><div class="kpi"><div class="kpi-label">Tightens</div><div class="kpi-value">${Number(m.tighten_total_today||0).toLocaleString()}</div></div><div class="kpi"><div class="kpi-label">NG Screws</div><div class="kpi-value">${Number(m.ng_screws_today||0).toLocaleString()}</div></div>${torqueKpi}</div></div><div class="gauge-panel"><div class="gauge-shell"><div class="gauge-arc" style="--pct:${p}"><div class="gauge-value">${p.toFixed(1)}%</div></div></div><div class="gauge-label">Fasten Pass Rate</div></div></div>${hist}${reasons}${note}</div></article>`}
+/* ---------------- Line status (TV) ---------------- */
+const LV={normal:'#34f5c5',watch:'#8f7dff',attention:'#ffb547',critical:'#ff4d6d',idle:'#5d7487',offline:'#5d7487'};
+const TAG_STATUS={normal:'Normal',watch:'Watch',attention:'Check bit',critical:'Replace bit',idle:'No data today',offline:'Offline'};
+const n0=v=>v==null?'—':Number(v).toLocaleString();
+function mins(v){v=Math.round(Number(v||0));const h=Math.floor(v/60),m=v%60;return h?`${h} h ${String(m).padStart(2,'0')} min`:`${m} min`}
+function dayLabel(iso){
+  const p=String(iso).split('-');const d=new Date(+p[0],+p[1]-1,+p[2]);
+  const ref=latestData&&latestData.production?new Date(latestData.production.now.slice(0,10)):new Date();
+  // add the year when the date is more than ~10 months away
+  const far=Math.abs(d-ref)>300*864e5;
+  return d.toLocaleDateString('en-US',far?{month:'short',year:'numeric'}:{month:'short',day:'numeric'});
+}
+const OVERALL_TEXT={
+  'ACTION REQUIRED':'Action required at a red station',
+  'ENGINEERING CHECK REQUIRED':'Engineering check needed at an amber station',
+  'ALL ACTIVE MACHINES NORMAL':'All running stations normal',
+  'NO PRODUCTION DATA TODAY — SHOWING RECENT HISTORY':'No production yet today',
+  'NO RECENT PRODUCTION DATA — WAITING FOR THE NEXT VALID JSON':'Waiting for production data',
+  'LIVE DATA UNAVAILABLE — SHOWING LATEST SAVED DATA':'Live data unavailable, showing saved data'
+};
+
+function renderHeader(d,p){
+  document.getElementById('pdLabel').textContent=p
+    ?`Production day ${dayLabel(p.production_day)}, 07:00 to 07:00${FIXED_DATE?' · review':''}`
+    :'Production day —';
+  const sh=document.getElementById('shiftPills');
+  const shownNo=p&&p.shift?p.shift.no:null;
+  sh.innerHTML=p?p.shifts.map(s=>`<button class="${s.no===shownNo?'on':''} ${s.state}" onclick="pickShift(${s.no})" title="${s.state==='now'?'Current shift':s.state==='done'?'Finished':'Not started'}">${esc(s.name)} · ${esc(s.label)}</button>`).join(''):'';
+  const machines=d.machines||[];
+  const live=machines.filter(m=>m.live_connection_available!==false&&!m.is_snapshot).length;
+  const sync=document.getElementById('sync');
+  const t=(d.last_updated||'').slice(11,19);
+  if(d.is_snapshot){sync.className='sync bad';sync.innerHTML=`<i></i><span>Live data unavailable · saved ${esc((d.snapshot_saved_at||'').slice(5,16))}</span>`}
+  else{sync.className='sync'+(live<machines.length?' part':'');sync.innerHTML=`<i></i><span>${live} of ${machines.length} stations ${FIXED_DATE?'with data':'live'} · ${FIXED_DATE?'data as of '+esc(p?p.now.slice(11,16):''):esc(t)}</span>`}
+  el.overallStatus.textContent=OVERALL_TEXT[d.overall_status]||d.overall_status||'';
+  el.overallStatus.className=Number(d.action_required_count||0)>0?'alert':'';
+}
+
+function stationModels(d,p){
+  const byPc={};(d.machines||[]).forEach(m=>byPc[m.pc_key]=m);
+  const list=p?p.stations:(d.machines||[]).map(m=>({pc_key:m.pc_key,machine:m.machine,kind:'screw',source_state:'no_data'}));
+  return list.map(s=>{
+    const m=byPc[s.pc_key]||{};
+    const off=s.source_state==='connection_error'||m.live_connection_available===false;
+    const hasData=!off&&s.tightens>0;
+    let level=off?'offline':(hasData?(m.level||'normal'):'idle');
+    if(level==='idle'&&!off&&m.level&&m.level!=='idle')level=m.level;
+    const tag={status:TAG_STATUS[level]||label(level),value:'—',sub:''};
+    if(off){tag.sub='No connection to the machine'}
+    else if(!hasData){tag.sub='No tightening this production day'}
+    else{
+      tag.value=`${Number(s.pass_rate).toFixed(1)}%`;
+      tag.sub=`${n0(s.ng)} NG · ${n0(s.uph_60)} UPH${s.idle_minutes>=10&&p.shift&&p.shift.started&&!p.shift.done?` · idle ${s.idle_minutes} min`:''}`;
+    }
+    return {key:s.pc_key,name:s.machine,kind:s.kind,level,color:LV[level]||LV.idle,hasData,tag,ng_rate:s.ng_rate,zoomable:Boolean(s.screw_map)};
+  });
+}
+
+function renderKpis(p){
+  const L=p?p.line:null;
+  const kPass=document.getElementById('kPass');
+  if(!L||L.pass_rate==null){
+    kPass.innerHTML=`<h3>Line pass rate</h3><div class="v">—</div><p>No tightening yet this production day.</p>`;
+  }else{
+    const dlt=L.delta_vs_prev;
+    const dtx=dlt==null?'':`<b class="${dlt>=0?'up':'down'}">${dlt>=0?'▲':'▼'} ${Math.abs(dlt).toFixed(2)} vs yesterday</b>`;
+    const pct=clamp(L.pass_rate), C=2*Math.PI*44;
+    kPass.innerHTML=`<h3>Line pass rate${dtx}</h3>
+      <div class="donut"><svg width="110" height="110" viewBox="0 0 110 110"><defs><linearGradient id="dg"><stop offset="0" stop-color="#4fd8ff"/><stop offset="1" stop-color="#34f5c5"/></linearGradient></defs>
+      <circle cx="55" cy="55" r="44" fill="none" stroke="rgba(127,152,173,.18)" stroke-width="10"/>
+      <circle cx="55" cy="55" r="44" fill="none" stroke="url(#dg)" stroke-width="10" stroke-linecap="round" stroke-dasharray="${(C*pct/100).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 55 55)"/></svg>
+      <div><div class="v">${Number(L.pass_rate).toFixed(1)}<small>%</small></div><p>${n0(L.ng)} NG of ${n0(L.tightens)} tightens</p></div></div>`;
+  }
+  const s=p?p.shift:null, kU=document.getElementById('kUph'), kR=document.getElementById('kRun');
+  if(!s||!s.started){
+    kU.innerHTML=`<h3>Throughput<b class="muted">target ${p?p.settings.uph_target:'—'} UPH</b></h3><div class="v">—</div><p>${s?esc(s.name)+' has not started.':''}</p>`;
+    kR.innerHTML=`<h3>Running time</h3><div class="v">—</div>`;
+    return;
+  }
+  const tgt=s.target_uph, a=s.actual_uph, r=s.run_rate;
+  const aCol=a==null?'':(a>=tgt*.9?'var(--ok)':'var(--check)');
+  let note='';
+  if(a!=null&&r!=null){
+    if(a>=tgt*.9)note='On target for this shift.';
+    else if(r>=tgt*.9)note='Machines run close to target. The gap is time lost to stops.';
+    else note=`Even while running the line makes ${Math.round(r)} an hour, below the target of ${tgt}.`;
+  }
+  kU.innerHTML=`<h3>Throughput ${s.done?'':'this shift'}<b class="muted">target ${tgt} UPH</b></h3>
+    <div class="uph"><div><span>Actual</span><b style="color:${aCol}">${a==null?'—':Math.round(a)}</b><i>${a==null?'':Math.round(a/tgt*100)+'% of target'}</i></div>
+    <div><span>Run rate</span><b style="color:var(--cyan)">${r==null?'—':Math.round(r)}</b><i>while running</i></div></div><p>${esc(note)}</p>`;
+  const rp=s.running_pct;
+  kR.innerHTML=`<h3>Running time<b class="muted">${esc(s.name)}${s.done?'':' so far'}</b></h3><div class="v">${rp==null?'—':Math.round(rp)}<small>%</small></div>
+    <div class="runbar"><i style="width:${clamp(rp)}%"></i></div><p>${mins(s.running_minutes)} running of ${mins(s.planned_minutes)} planned, breaks excluded</p>`;
+}
+
+/* Bits: one list of every driver, most urgent first. */
+function bitItems(d){
+  const items=[];
+  (d.machines||[]).forEach(m=>driverList(m.bit_health).forEach(b=>{
+    if(m.live_connection_available===false)return;
+    const sig=b.failure_signal||{};
+    const lv=b.risk_level||'normal';
+    const minConf=Number((b.alert_thresholds||{}).prediction_min_confidence||0);
+    const trusted=Number(b.prediction_confidence||0)>=minConf;
+    const sched=b.prediction_mode==='scheduled';
+    const date=(sched||trusted)?b.predicted_replacement_date:null;
+    let rank=9,tagTxt='',kind='ok';
+    if(sig.failed){rank=0;tagTxt='Failed';kind='act'}
+    else if(lv==='critical'){rank=1;tagTxt='Replace now';kind='act'}
+    else if(lv==='attention'){rank=2;tagTxt='Check now';kind='check'}
+    else if(lv==='watch'){rank=3;tagTxt=date?`${sched?'Planned':'Predicted'} ${dayLabel(date)}`:'Watch';kind='watch'}
+    else if(date){rank=4;tagTxt=`${sched?'Planned':'Predicted'} ${dayLabel(date)}`;kind='ok'}
+    const short=String(b.driver_label||('Driver '+b.driver_id)).replace(/\s*\(.*\)/,'');
+    items.push({m,b,sig,lv,rank,tagTxt,kind,date,sched,trusted,name:`${m.machine} · ${short}`,positions:(String(b.driver_label).match(/\((.*)\)/)||[])[1]||''});
+  }));
+  items.sort((x,y)=>x.rank-y.rank||String(x.date||'9999').localeCompare(String(y.date||'9999')));
+  return items;
+}
+const KC={act:'var(--act)',check:'var(--check)',watch:'var(--watch)',ok:'var(--ok)'};
+function pmCard(it){
+  const b=it.b,sig=it.sig;
+  let text='',meter='';
+  if(sig.failed){
+    text=`${(sig.reasons||[]).join('/')} is ${sig.recent_rate}% over the last ${sig.recent_window} screws, against a normal ${sig.baseline_rate}%. Replace the bit now.`;
+    meter=`<div class="meter" style="--w:${clamp(sig.recent_rate/sig.fail_limit*100)}%">${sig.recent_rate}%<i></i>limit ${sig.fail_limit}%</div>`;
+  }else if(sig.short_term_alarm){
+    text=`NG is ${sig.short_term_rate}% over the last ${sig.short_term_window} screws, at or above the ${sig.short_term_limit}% limit. Inspect the bit.`;
+    meter=`<div class="meter" style="--w:100%">${sig.short_term_rate}%<i></i>limit ${sig.short_term_limit}%</div>`;
+  }else if(it.sched&&b.replace_at_screws){
+    const used=Number(b.running_count||0),tot=Number(b.replace_at_screws),left=Math.max(0,tot-used);
+    text=left>0?`Replace at ${n0(tot)} screws. ${n0(used)} done${b.days_to_replacement!=null?`, about ${b.days_to_replacement} day${b.days_to_replacement==1?'':'s'} left at the current pace`:''}.`
+               :`Past its planned life of ${n0(tot)} screws (${n0(used)} done). Replace at the next stop.`;
+    meter=`<div class="meter" style="--w:${clamp(used/tot*100)}%">${Math.round(used/tot*100)}%<i></i>${left>0?n0(left)+' left':'due'}</div>`;
+  }else if((b.alert_reasons||[]).length){
+    text=b.alert_reasons[0];
+    meter=b.estimated_bit_life!=null?`<div class="meter" style="--w:${clamp(b.prediction_confidence)}%">Confidence ${Number(b.prediction_confidence||0)}%<i></i></div>`:'';
+  }else{
+    text=`NG trend ${b.latest_smoothed_ng_rate==null?'—':Number(b.latest_smoothed_ng_rate).toFixed(2)+'%'}, replacement level ${b.prediction_threshold_ng_rate}%.`;
+    meter=`<div class="meter" style="--w:${clamp(b.prediction_confidence)}%">Confidence ${Number(b.prediction_confidence||0)}%<i></i></div>`;
+  }
+  return `<div class="pm" style="--c:${KC[it.kind]}" onclick="openDriverMethod('${esc(it.m.pc_key)}','${esc(b.driver_id)}')"><div class="h"><b>${esc(it.name)}</b><span>${esc(it.tagTxt||'Normal')}</span></div>
+    ${it.positions?`<div class="pos">${esc(it.positions)}</div>`:''}<p>${esc(text)}</p>${meter}</div>`;
+}
+function renderBits(d){
+  const items=bitItems(d);
+  const urgent=items.filter(x=>x.rank<=4);
+  const shown=urgent.slice(0,4);
+  document.getElementById('pmList').innerHTML=shown.length?shown.map(pmCard).join('')
+    :`<div class="pm-empty">No bit needs attention. Every driver is below its watch level.</div>`;
+  const rest=items.length-shown.length;
+  document.getElementById('pmNote').innerHTML=`${rest>0?`${rest} other driver${rest>1?'s':''} <b>need${rest>1?'':'s'} nothing now</b>. `:''}After a bit change, tell the Automation Team so the prediction restarts from that moment.`;
+  // left column: the next replacements by date
+  const due=items.filter(x=>x.rank<=2||x.date).slice(0,4);
+  const chip=x=>x.rank<=2?`<b style="background:${KC[x.kind]};color:${x.kind==='check'?'#1b1200':'#fff'}">Now</b>`
+    :`<b class="${x.kind}">${dayLabel(x.date)}</b>`;
+  document.getElementById('kBits').innerHTML=`<h3>Screw bits due</h3><div class="due">${due.length?due.map(x=>`<div>${chip(x)}<span>${esc(x.name)}${x.sched&&x.rank>2?' <em>planned</em>':''}</span></div>`).join(''):'<div><span class="muted">No replacement date yet</span></div>'}</div>`;
+}
+
+function renderProgress(p){
+  const box=document.getElementById('progress');
+  const s=p&&p.shift;
+  if(!s){box.innerHTML='<h3>Shift progress</h3>';return}
+  const pct=s.elapsed_ratio*100;
+  const brk=s.breaks.map(b=>`<u style="left:${b.from*100}%;width:${(b.to-b.from)*100}%"></u>`).join('');
+  const brl=s.breaks.map(b=>`<span class="mid" style="left:${(b.from+b.to)*50}%">break</span>`).join('');
+  const end=s.label.split('–')[1];
+  const diff=s.vs_target;
+  const now=s.started&&!s.done?`<b style="left:${pct}%"></b>`:'';
+  let foot='';
+  if(!s.started)foot=`Starts at ${esc(s.label.split('–')[0])}. Target ${n0(s.target_shift)} boards.`;
+  else if(s.done)foot=`Finished: ${n0(s.boards)} boards against a target of ${n0(s.target_shift)}.`;
+  else if(s.actual_uph!=null)foot=`At this shift's pace (${Math.round(s.actual_uph)} UPH): about ${n0(s.projected_boards)} boards by ${esc(end)}, target ${n0(s.target_shift)}.`;
+  box.innerHTML=`<h3>${esc(s.name)} progress<small>${esc(s.label.replace('–',' → '))}</small></h3>
+    <div class="prog"><div class="track"><i style="width:${pct}%"></i>${brk}${now}</div>
+    <div class="pl"><span>${esc(s.label.split('–')[0])}</span>${brl}<span style="right:0">${esc(end)}</span></div></div>
+    <div class="pg"><div><b>${n0(s.boards)}</b><i>boards ${s.done?'':'so far'}</i></div><div><b>${n0(s.done?s.target_shift:s.target_by_now)}</b><i>target${s.done?'':' by now'}</i></div>
+    <div><b style="color:${diff>=0?'var(--ok)':'var(--check)'}">${diff>=0?'+':'−'}${n0(Math.abs(s.done?s.boards-s.target_shift:diff))}</b><i>${(s.done?s.boards-s.target_shift:diff)>=0?'ahead':'behind'}</i></div></div>
+    <div class="pfoot">${foot}</div>`;
+}
+
+function renderHourly(p,stations){
+  const box=document.getElementById('hourly');
+  const s=p&&p.shift;
+  if(!s){box.innerHTML='<h3>Boards per hour</h3>';return}
+  const H=s.hours, n=H.length, W=660, Y0=150, HMAX=118;
+  const tgt=s.target_uph;
+  const vmax=Math.max(tgt*1.12,...H.map(h=>h.boards||0))*1.1;
+  const yv=v=>Y0-v/vmax*HMAX;
+  const step=(W-150)/n, bw=Math.min(40,step*.62), x0=34;
+  let g='';
+  H.forEach((h,i)=>{
+    const x=x0+i*step;
+    const lab=`${h.hour}${h.break_minutes>=15?' break':''}`;
+    if(h.boards!=null){
+      g+=`<rect x="${x}" y="${yv(h.boards).toFixed(0)}" width="${bw}" height="${(Y0-yv(h.boards)).toFixed(0)}" rx="3" fill="url(#bar)" opacity="${h.state==='now'?.55:1}"/>`;
+      g+=`<text x="${x+bw/2}" y="${(yv(h.boards)-6).toFixed(0)}" text-anchor="middle" class="bv">${h.boards}</text>`;
+    }
+    g+=`<text x="${x+bw/2}" y="${Y0+18}" text-anchor="middle" class="bl ${h.state==='now'?'now':''}">${h.state==='now'?h.hour+' now':lab}</text>`;
+  });
+  g+=`<line x1="${x0-6}" y1="${yv(tgt).toFixed(0)}" x2="${x0+n*step-step+bw+6}" y2="${yv(tgt).toFixed(0)}" stroke="rgba(230,246,255,.55)" stroke-width="1.4" stroke-dasharray="7 5"/>`;
+  g+=`<text x="0" y="${(yv(tgt)+4).toFixed(0)}" class="bt">${tgt}</text>`;
+  // NG % lines, one per station: grey when the station is normal, its status colour otherwise
+  const byKey={};stations.forEach(st=>byKey[st.key]=st);
+  const series=stations.map(st=>({st,vals:H.map(h=>h.ng&&h.ng[st.key]?h.ng[st.key].ng_rate:null)}));
+  const allv=series.flatMap(x=>x.vals).filter(v=>v!=null);
+  const nmax=Math.max(5,Math.ceil(Math.max(0,...allv)*1.15));
+  const ny=v=>Y0-Math.min(v,nmax)/nmax*HMAX;
+  const hot=st=>['watch','attention','critical'].includes(st.level);
+  const lab=[];
+  [...series.filter(x=>!hot(x.st)),...series.filter(x=>hot(x.st))].forEach(({st,vals})=>{
+    const on=hot(st), c=on?st.color:'rgba(160,180,195,.45)';
+    let seg=[],segs=[];
+    vals.forEach((v,i)=>{if(v==null){if(seg.length)segs.push(seg);seg=[]}else seg.push([x0+i*step+bw/2,ny(v)])});
+    if(seg.length)segs.push(seg);
+    segs.forEach(sg=>{g+=sg.length>1?`<polyline points="${sg.map(p=>p.map(v=>v.toFixed(0)).join(',')).join(' ')}" fill="none" stroke="${c}" stroke-width="${on?2.6:1.4}" ${on?`style="filter:drop-shadow(0 0 4px ${c})"`:''}/>`:`<circle cx="${sg[0][0].toFixed(0)}" cy="${sg[0][1].toFixed(0)}" r="2" fill="${c}"/>`});
+    if(on){
+      vals.forEach((v,i)=>{if(v!=null)g+=`<circle cx="${(x0+i*step+bw/2).toFixed(0)}" cy="${ny(v).toFixed(0)}" r="3" fill="${c}"/>`});
+      const li=vals.map((v,i)=>v==null?-1:i).filter(i=>i>=0).pop();
+      if(li!=null&&li>=0)lab.push({x:x0+li*step+bw/2+10,y:ny(vals[li])+4,c,t:`${st.name} NG ${vals[li].toFixed(1)}%`});
+    }
+  });
+  // labels: keep above the hour axis and 15 px apart, pushing upwards from the bottom
+  lab.sort((a,b)=>b.y-a.y);
+  let floor=Y0-4;
+  lab.forEach(l=>{l.y=Math.min(l.y,floor);floor=l.y-15});
+  lab.forEach(l=>{g+=`<text x="${Math.min(l.x,W-120).toFixed(0)}" y="${Math.max(12,l.y).toFixed(0)}" fill="${l.c}" class="nl">${esc(l.t)}</text>`});
+  g+=`<text x="${W}" y="12" text-anchor="end" class="bt dim">NG scale 0–${nmax}%</text>`;
+  box.innerHTML=`<h3>Boards per hour<small>dashed = target ${tgt} · lines = NG % per station, grey when normal</small></h3>
+    <svg width="100%" height="172" viewBox="0 0 ${W} 172" preserveAspectRatio="xMinYMid meet"><defs><linearGradient id="bar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4fd8ff"/><stop offset="1" stop-color="rgba(79,216,255,.15)"/></linearGradient></defs>${g}</svg>`;
+}
+
+function renderLine(d){
+  const p=d.production;
+  renderHeader(d,p);
+  const stations=stationModels(d,p);
+  const out=p&&p.stations.find(s=>s.is_output);
+  const running=Boolean(out&&out.idle_minutes!=null&&out.idle_minutes<(p.settings.stop_gap_min||10)&&p.shift&&p.shift.started&&!p.shift.done);
+  renderScene(document.getElementById('stage'),stations,running);
+  renderKpis(p);
+  renderBits(d);
+  renderProgress(p);
+  renderHourly(p,stations);
+  if(typeof refreshInside==='function')refreshInside();   // screwmap.js: keep an open machine view live
+}
+function pickShift(no){
+  chosenShift=(latestData&&latestData.production&&latestData.production.current_shift_no===no&&!FIXED_DATE)?null:no;
+  if(!FIXED_DATE)saveShift(chosenShift);
+  load();
+}
+
+
+/* Review another moment without changing the address (kiosk / AutoHotkey).
+ * Click the clock -> pick date and time -> Show. The TV then behaves as if
+ * opened with ?date=...&time=..., and goes back to live after REVIEW_MINUTES. */
+const REVIEW_MINUTES=10;
+let reviewTimer=null;
+function toggleTimePicker(){
+  const p=document.getElementById('timePicker');
+  p.hidden=!p.hidden;
+  if(p.hidden)return;
+  const now=latestData&&latestData.production?latestData.production.now:'';
+  document.getElementById('tpDate').value=FIXED_DATE||localDate();
+  document.getElementById('tpTime').value=FIXED_TIME||(now?now.slice(11,16):'');
+}
+function setReview(d,t){
+  FIXED_DATE=d||null;
+  FIXED_TIME=d&&t?t:null;
+  chosenShift=FIXED_DATE&&!FIXED_TIME?1:null;   // whole day -> open on Shift 1
+  document.querySelector('.tv-head').classList.toggle('review',!!FIXED_DATE);
+  clearTimeout(reviewTimer);
+  if(FIXED_DATE)reviewTimer=setTimeout(()=>setReview(null,null),REVIEW_MINUTES*60000);
+  document.getElementById('timePicker').hidden=true;
+  load();
+}
+function applyTimePicker(){
+  const d=document.getElementById('tpDate').value, t=document.getElementById('tpTime').value;
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(d))return;
+  setReview(d,/^\d{2}:\d{2}$/.test(t)?t:null);
+}
+
+
+/* Fit the 1920x1080 TV layout to any screen. */
+function fitTv(){
+  const tv=document.getElementById('tv');
+  const k=Math.min(window.innerWidth/1920,window.innerHeight/1080);
+  tv.style.transform=`scale(${k})`;
+  tv.style.left=`${Math.max(0,(window.innerWidth-1920*k)/2)}px`;
+  tv.style.top=`${Math.max(0,(window.innerHeight-1080*k)/2)}px`;
+}
 
 /* ---------------- Bit-life cards ---------------- */
 function formatPredictionCount(v){
@@ -116,15 +437,16 @@ function bitCard(m){
   </div></article>`;
 }
 
-/* ---------------- Latest production ---------------- */
-function latestCard(s){if(!s||!s.exists)return `<article class="latest-card"><div class="latest-inner"><div class="latest-title">LATEST PRODUCTION</div><div class="data-window">No completed production summary is available yet.</div></div></article>`;const p=clamp(s.fasten_pass_rate);return `<article class="latest-card"><div class="latest-inner"><div class="latest-head"><div><div class="latest-title">LATEST PRODUCTION</div><div class="data-window">Line Summary · Data date: ${esc(s.data_date)} · ${Number(s.days_old||0)===1?"Yesterday's completed production":"Latest completed production run"}</div></div><div class="latest-pill">Line Summary</div></div><div class="latest-layout"><div class="latest-gauge"><div class="gauge-shell"><div class="gauge-arc" style="--pct:${p}"><div class="gauge-value">${p.toFixed(1)}%</div></div></div><div><div class="pass-label">Line Fasten Pass Rate</div><div class="pass-caption">Latest completed line-level production summary</div></div></div><div class="latest-metrics"><div class="latest-metric"><span>Boards</span><strong>${Number(s.board_total||0).toLocaleString()}</strong></div><div class="latest-metric"><span>Total Tightens</span><strong>${Number(s.tighten_total||0).toLocaleString()}</strong></div><div class="latest-metric"><span>NG Screws</span><strong>${Number(s.ng||0).toLocaleString()}</strong></div><div class="latest-metric"><span>Machines Included</span><strong>${Number(s.machine_count||0)}</strong></div></div></div></div></article>`}
-
 /* ---------------- Tabs ---------------- */
 function switchView(viewId,btn){
+  if(viewId!=='lineView'&&typeof closeInside==='function')closeInside(true);
   document.querySelectorAll('.view-panel').forEach(x=>x.classList.toggle('active',x.id===viewId));
-  document.querySelectorAll('.tabbtn[data-view]').forEach(x=>x.classList.toggle('active',x===btn));
+  // every tab bar (TV header and page header) shows the same active tab
+  document.querySelectorAll('.tabbtn[data-view]').forEach(x=>x.classList.toggle('active',x.dataset.view===viewId));
+  document.body.classList.toggle('tv-mode',viewId==='lineView');
+  if(viewId==='lineView')fitTv();
+  window.scrollTo({top:0});
   if(viewId==='methodView')requestAnimationFrame(renderMethod);
-  if(viewId==='torqueView')loadTorqueDetail();
   if(viewId==='engView')openEngineering();
 }
 function selectBitMachine(pcKey){
@@ -353,7 +675,7 @@ function renderThresholdTable(bit){
       <tr><td><span class="status-dot attention"></span>Engineering Check</td><td>Today's NG ≥ ${Number(t.replacement_ng_rate||4).toFixed(1)}% for one day, or (prediction confidence ≥ ${Number(t.prediction_min_confidence||0)}%) remaining life ≤ ${Number(t.attention_remaining_ratio||.20)*100}% or replacement within ${Number(t.attention_days||3)} days.</td><td>Inspect Bit and Prepare Replacement</td></tr>
       <tr><td><span class="status-dot critical"></span>Maintenance Required</td><td>3-day smoothed NG ≥ ${Number(t.replacement_ng_rate||4).toFixed(1)}% (sustained, not a single day), or (prediction confidence ≥ ${Number(t.prediction_min_confidence||0)}%) predicted life reaches zero while the smoothed NG is above ${Number(t.watch_ng_rate||3).toFixed(1)}%.</td><td>Replace Bit Soon</td></tr>
     </tbody></table>
-    <div class="explanation-note">Thresholds are set per driver from its own normal Line 4 NG level (watch ≈ 2.5×, replacement ≈ 4× its baseline; Screw1 Driver 1 set manually from its bit-wear history). NG-rate rules work from the first production day; life-left and replacement-date rules apply only once the prediction confidence reaches ${Number(t.prediction_min_confidence||0)}%. Single-day NG-rate alerts require more than ${Number(t.minimum_sample||80).toLocaleString()} valid tightening records to avoid reacting to very small samples.</div>`;
+    <div class="explanation-note">Thresholds are set per driver from its own normal NG level (watch ≈ 2.5×, replacement ≈ 4× its baseline). NG-rate rules work from the first production day; life-left and replacement-date rules apply only once the prediction confidence reaches ${Number(t.prediction_min_confidence||0)}%. Single-day NG-rate alerts require more than ${Number(t.minimum_sample||80).toLocaleString()} valid tightening records to avoid reacting to very small samples.</div>`;
 }
 function renderExplanation(bit){
   const points=bit.explanation_points||[];
@@ -406,56 +728,6 @@ function renderExplanation(bit){
  * Loaded only when the tab is opened or "Load" is pressed.
  */
 const eng={data:null,pc:null,screw:null};
-/* ---------------- Six-screw torque tab ---------------- */
-function torquePointCard(p){
-  const avg=p.avg_torque==null?'—':Number(p.avg_torque).toFixed(2);
-  const min=p.min_torque==null?'—':Number(p.min_torque).toFixed(2);
-  const max=p.max_torque==null?'—':Number(p.max_torque).toFixed(2);
-  // NG rate per position; 3%+ is shown in red so a weak driver stands out.
-  const ngRate=p.ng_rate==null?null:Number(p.ng_rate);
-  const ngText=ngRate==null?'NG: —':`NG: ${Number(p.ng||0).toLocaleString()} / ${Number(p.tighten_total||0).toLocaleString()} (${ngRate.toFixed(2)}%)`;
-  const ngStyle=ngRate!=null&&ngRate>=3?' style="color:#f87171;font-weight:600"':'';
-  const name=p.name||`Position ${p.position}`;
-  return `<div class="point-card" title="${esc(p.label)}"><div class="point-name">${esc(name)}</div><div class="point-value">${avg}</div><div class="point-meta">OK samples: ${Number(p.sample_count||0).toLocaleString()}<br/>Min: ${min} · Max: ${max}<br/><span${ngStyle}>${ngText}</span></div></div>`;
-}
-function renderTorqueDetail(d){
-  el.torqueDetailSub.textContent=d.exists
-    ? `Data date: ${d.display_date} · ${d.is_historical?'Historical fallback':'Current production data'}`
-    : `No valid Six-Screw torque data available for ${d.requested_date||'the selected date'}.`;
-  if(!d.exists){
-    el.torqueDetailContent.innerHTML=`<div class="torque-empty">${esc(d.message||'No valid torque values found.')}</div>`;
-    return;
-  }
-  const byGroup={};
-  (d.points||[]).forEach(p=>{if(!byGroup[p.group])byGroup[p.group]=[];byGroup[p.group].push(p)});
-  const groups=[
-    ['Left HS','L1–L6: six left heat-sink screws, one per driver (fastened together)'],
-    ['Right HS','R1–R6: six right heat-sink screws, one per driver (fastened together)'],
-    ['Upper 4','U1–U4: the four upper screws (U1/U3 by driver 6, U2/U4 by driver 4)']
-  ];
-  el.torqueDetailContent.innerHTML=
-    `<div class="torque-groups">${groups.map(([name,desc])=>`<section class="torque-group"><h3>${name}</h3><div class="torque-detail-sub">${desc}</div><div class="point-grid">${(byGroup[name]||[]).map(torquePointCard).join('')}</div></section>`).join('')}</div>`+
-    `<div class="torque-note">Each card is one physical screw position. Average, min and max torque use the OK tightening records for that position on the displayed production date; NG counts every tightening record (NG rate of 3% or more is shown in red). Hover a card for its driver and CSV position.</div>`;
-}
-async function loadTorqueDetail(){
-  try{
-    // Local date (not UTC), so the page does not jump to "tomorrow" in the evening.
-    const d=localDate();
-    const r=await fetch(`/api/six_screw_torque_detail?date=${encodeURIComponent(d)}&_=${Date.now()}`,{cache:'no-store'});
-    const j=await r.json();
-    if(!r.ok||j.error)throw new Error(j.error||`HTTP ${r.status}`);
-    renderTorqueDetail(j);
-  }catch(e){
-    el.torqueDetailSub.textContent='Unable to load Six-Screw torque detail.';
-    el.torqueDetailContent.innerHTML=`<div class="torque-empty">${esc(e.message||e)}</div>`;
-  }
-}
-
-/* ---------------- Engineering Analysis tab ----------------
- * Uses /api/dashboard_data (daily analysis), /api/torque_detail (one
- * position's torque by board) and /api/board_search (one board SN).
- * Loaded only when the tab is opened or "Load" is pressed.
- */
 const ENG_COLORS=['#38bdf8','#22c55e','#f59e0b','#a78bfa','#f472b6'];
 
 function engEl(id){return document.getElementById(id)}
@@ -473,6 +745,7 @@ function openEngineering(){
 
 async function loadEngineering(){
   const d=engEl('engDate').value||localDate();
+  loadEngEvents(d);
   engEl('engSub').textContent=`Loading ${d}…`;
   try{
     const r=await fetch(`/api/dashboard_data?date=${encodeURIComponent(d)}`,{cache:'no-store'});
@@ -676,25 +949,71 @@ async function searchBoard(){
   }catch(e){out.innerHTML=`<div class="eng-empty">Search failed: ${esc(e.message||e)}</div>`;}
 }
 
+
+/* ---------------- Engineering: shifts and production events ---------------- */
+const EV_TYPES={stop:'Stops',ng:'NG above watch',bit_change:'Bit changes',bit_failure:'Bit alarms',status:'Status changes',shift:'Shift starts'};
+const engEv={data:null,filter:'all'};
+async function loadEngEvents(d){
+  engEl('engEvents').innerHTML='<div class="eng-empty">Loading…</div>';
+  engEl('engShifts').innerHTML='';
+  try{
+    const q=`date=${encodeURIComponent(d)}`+(FIXED_TIME&&d===FIXED_DATE?`&time=${encodeURIComponent(FIXED_TIME)}`:'');
+    const r=await fetch(`/api/line_events?${q}`,{cache:'no-store'});
+    const j=await r.json();
+    if(!r.ok||j.error)throw new Error(j.error||`HTTP ${r.status}`);
+    engEv.data=j;
+    renderEngShifts();renderEngEvents();
+  }catch(e){engEl('engEvents').innerHTML=`<div class="eng-empty">Unable to load events: ${esc(e.message||e)}</div>`}
+}
+function renderEngShifts(){
+  const j=engEv.data;
+  engEl('engShiftSub').textContent=`Production day ${j.production_day}, 07:00 to 07:00 · output counted at ${j.output_machine||'—'} · target ${j.settings.uph_target} UPH · breaks ${j.settings.breaks.join(', ')} · stop = no tightening for ${j.settings.stop_gap_min} min or more`;
+  if(!j.shifts.length){engEl('engShifts').innerHTML='<div class="eng-empty">No shift has started yet.</div>';return}
+  const row=s=>`<tr><td>${esc(s.name)} <span class="muted">${esc(s.label)}${s.done?'':' · so far'}</span></td>
+    <td class="num">${mins(s.planned_minutes)}</td><td class="num">${mins(s.stop_minutes)} <span class="muted">(${s.stop_count})</span></td>
+    <td class="num">${s.running_pct==null?'—':s.running_pct.toFixed(0)+'%'}</td><td class="num">${n0(s.boards)}</td>
+    <td class="num">${s.actual_uph==null?'—':s.actual_uph.toFixed(1)}</td><td class="num">${s.run_rate==null?'—':s.run_rate.toFixed(1)}</td>
+    <td class="num ${s.vs_target<0?'eng-bad':''}">${s.vs_target>=0?'+':''}${n0(s.vs_target)}</td></tr>`;
+  engEl('engShifts').innerHTML=`<div class="eng-table-wrap"><table class="eng-table"><thead><tr><th>Shift</th><th class="num">Planned</th><th class="num">Stops (count)</th><th class="num">Running</th><th class="num">Boards</th><th class="num">Actual UPH</th><th class="num">Run rate</th><th class="num">vs target</th></tr></thead><tbody>${j.shifts.map(row).join('')}</tbody></table></div>`;
+}
+function engEventFilter(f){engEv.filter=f;renderEngEvents()}
+function renderEngEvents(){
+  const j=engEv.data; if(!j)return;
+  const counts={};j.events.forEach(e=>counts[e.type]=(counts[e.type]||0)+1);
+  engEl('engEventFilter').innerHTML=[['all',`All (${j.events.length})`],...Object.keys(EV_TYPES).filter(k=>counts[k]).map(k=>[k,`${EV_TYPES[k]} (${counts[k]})`])]
+    .map(([k,t])=>`<button class="machine-pick ${engEv.filter===k?'active':''}" onclick="engEventFilter('${k}')">${esc(t)}</button>`).join('');
+  const list=j.events.filter(e=>engEv.filter==='all'||e.type===engEv.filter);
+  engEl('engEvents').innerHTML=list.length?`<div class="eng-table-wrap"><table class="eng-table ev-table"><thead><tr><th>Time</th><th>Type</th><th>What happened</th></tr></thead><tbody>${
+    list.map(e=>`<tr><td class="num">${esc(e.time.slice(5))}</td><td><span class="ev-chip ${esc(e.type)}">${esc(EV_TYPES[e.type]||e.type)}</span></td><td>${esc(e.text)}</td></tr>`).join('')
+  }</tbody></table></div>`:'<div class="eng-empty">Nothing recorded.</div>';
+}
+
 /* ---------------- Main render/load ---------------- */
 function render(d){
   latestData=d;
   const machines=d.machines||[];
-  el.machineGrid.innerHTML=machines.map(machineCard).join('');
+  try{renderLine(d)}catch(e){console.error(e)}
   el.bitGrid.innerHTML=machines.map(bitCard).join('');
-  el.latestProduction.innerHTML=latestCard(d.latest_production_summary||{});
-  el.overallStatus.textContent=d.overall_status||'STATUS UNAVAILABLE';
-  el.overallStatus.classList.toggle('overall-alert',Number(d.action_required_count||0)>0);
-  el.overallStatus.classList.toggle('overall-history',String(d.overall_status||'').startsWith('NO ')||Boolean(d.is_snapshot));
-  if(d.is_snapshot){el.snapshotBanner.style.display='block';el.snapshotBanner.textContent=`Live APIs are unavailable. Showing latest saved data from ${d.snapshot_saved_at||'the last successful update'}.`}else{el.snapshotBanner.style.display='none'}
+  if(d.is_snapshot){el.snapshotBanner.style.display='block';el.snapshotBanner.textContent=`Live data is unavailable. Showing the latest saved data from ${d.snapshot_saved_at||'the last successful update'}.`}else{el.snapshotBanner.style.display='none'}
+  if(d.bit_changes&&d.bit_changes.error){console.warn(d.bit_changes.error);el.snapshotBanner.style.display='block';el.snapshotBanner.textContent=d.bit_changes.error}
   el.lastUpdated.textContent=d.is_snapshot?`Last live update: ${d.snapshot_saved_at||'—'}`:`Last updated: ${d.last_updated||'—'}`;
+  clock();
   if(document.getElementById('methodView').classList.contains('active'))requestAnimationFrame(renderMethod);
 }
+let loading=false, loadAgain=false;
 async function load(){
+  // never stack requests: if the last one is still running, skip this round
+  if(loading){loadAgain=true;return}
+  loading=true;
   try{
     const controller=new AbortController();
     const timeoutId=setTimeout(()=>controller.abort(),120000);
-    const r=await fetch(`/api/public_line_status?date=${encodeURIComponent(localDate())}`,{cache:'no-store',signal:controller.signal});
+    let q=`date=${encodeURIComponent(localDate())}`;
+    if(FIXED_TIME)q+=`&time=${encodeURIComponent(FIXED_TIME)}`;
+    // live TV: drop a picked shift once its time is up (back to the current shift)
+    if(chosenShift&&!FIXED_DATE&&!_q.get('shift')&&savedShift()===null)chosenShift=null;
+    if(chosenShift)q+=`&shift=${chosenShift}`;
+    const r=await fetch(`/api/public_line_status?${q}`,{cache:'no-store',signal:controller.signal});
     clearTimeout(timeoutId);
     const d=await r.json();
     if(!r.ok||d.error)throw new Error(d.error||'Load failed');
@@ -703,12 +1022,14 @@ async function load(){
     console.error(e);
     try{
       const fallback=await fetch('/api/public_last_snapshot',{cache:'no-store'});
-      if(fallback.ok){render(await fallback.json())}else{el.overallStatus.textContent='LATEST SAVED DATA UNAVAILABLE'}
-    }catch(_){el.overallStatus.textContent='LATEST SAVED DATA UNAVAILABLE'}
+      if(fallback.ok){render(await fallback.json())}else{el.overallStatus.textContent='Saved data unavailable'}
+    }catch(_){el.overallStatus.textContent='Saved data unavailable'}
   }
+  finally{loading=false;if(loadAgain){loadAgain=false;load()}}
 }
 window.addEventListener('resize',()=>{
+  fitTv();
   if(document.getElementById('methodView').classList.contains('active'))renderMethod();
   if(document.getElementById('engView').classList.contains('active'))drawEngHourly();
 });
-clock();load();setInterval(clock,1000);setInterval(load,30000);
+fitTv();clock();load();setInterval(clock,1000);setInterval(load,30000);

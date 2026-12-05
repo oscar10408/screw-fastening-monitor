@@ -1,47 +1,67 @@
 r"""
-Line 4 Public Pass Rate Monitor  (Line 3 TEST engine, converted to Line 4)
+Line 3 Pass Rate Monitor: screw-fastening line with 2 screw gantries + 3 cobots
 
-Machines (3):
-- Screw1       PC1   <Screw1 IP>:9001       (D:\MachineApp\vision\ScrewApp_*)
-- Screw2       PC2   <Screw2 IP>:9001       (same layout as Screw1)
-- Six Screws   PC3   <Six Screws IP>:9101   (SixScrewProgram: L1-L6, R1-R6, U1-U4)
+Machines (5), one client reader per machine PC (client_reader/):
+- Screw1   PC1   <Screw1 IP>:9001   (D:\MachineApp\vision\ScrewApp_*)
+- Screw2   PC2   <Screw2 IP>:9001   (same layout as Screw1)
+- Cobot1   PC3   <Cobot1 IP>:9101   left heat sink  L1-L6
+- Cobot2   PC4   <Cobot2 IP>:9102   right heat sink R1-R6
+- Cobot3   PC5   <Cobot3 IP>:9103   upper screws    U1-U4
 
 Features:
 - Full-color status cards + circular fasten pass-rate gauges
 - LATEST PRODUCTION line summary
 - Bit-life prediction for every screwdriver (電批), per-driver thresholds
-- Optional planned replacement by screw count + fast failure detection
-  (BIT_REPLACE_AT_SCREWS / BIT_FAILURE_REASONS, off for Line 4 until tuned)
+- Planned replacement by screw count + fast failure detection
 - Bit Prediction Method tab + Engineering Analysis tab
-- Six-Screw Torque Detail tab (torque per position, L/R/U)
 - Auto refresh every 30 s, historical and saved-snapshot fallback
 
+Smart-factory Line Status (TV, 1920x1080, scales to any screen):
+- 3D line view with one card per station (production-day pass rate,
+  NG, boards in the last 60 min), shift pills, line pass rate vs yesterday
+- Tap a station: screw map of the board with each screw's NG rate
+- Shift throughput: actual UPH (boards / planned hours) and run rate
+  (boards / running hours), running time %, shift progress vs UPH_TARGET,
+  boards per hour with each station's NG % line (grey when normal)
+- Predictive-maintenance column built from the bit-life prediction
+- Engineering tab: per-shift table + production events (stops, NG hours,
+  bit changes, status changes, bit alarms) from /api/line_events
+- Settings: SHIFTS, BREAK_WINDOWS, UPH_TARGET, STOP_GAP_MIN, LINE_FLOW,
+  OUTPUT_PC (search "PRODUCTION: shifts")
+- Review / replay: /?date=2026-11-03&time=14:32  (&shift=2)
+
 CONFIG:
-  - PC_CONFIG: ports, date format, index base, positions to skip
-  - Machine URLs: set SCREW1_URL / SCREW2_URL / SIXSCREW_URL environment
-    variables (the defaults are placeholder addresses)
+  - PC_CONFIG: ports, date format, index base, positions to skip,
+    pre-run rounds (Cobot1/2) and positioning programs (Screw2)
+  - Machine URLs: set SCREW1_URL / SCREW2_URL / COBOT1_URL / COBOT2_URL /
+    COBOT3_URL environment variables (the defaults are placeholder addresses)
   - NG_THRESHOLDS, BIT_REPLACE_AT_SCREWS, BIT_SHORT_TERM_NG_LIMIT: example
-    values per driver; re-derive them from your own production data
-  - DEFAULT_BIT_CHANGE_DATE / BIT_CHANGE_DATES: set to the real dates
-  Machine readers: client_reader/ (one script + .bat + .ahk per machine PC).
+    values per driver (tuned to simulate.py); re-derive them from your own
+    production data
+  - DEFAULT_BIT_CHANGE_DATE / bit_changes.json: set to the real dates
   Helper: /api/probe?pc=PC1&date=YYYY-MM-DD  shows one machine/day's raw
   columns, positions, drivers, rounds and programs (no filtering).
 
 Folder layout (copy the whole folder when deploying):
-    line4_dashboard/
+    line3_dashboard/
     ├── app.py
     ├── templates/
     │   └── line_display.html
     └── static/
         ├── dashboard.css
-        └── dashboard.js
+        ├── dashboard.js
+        ├── scene.js
+        ├── screwmap.js
+        └── fonts/        (bundled, no internet needed)
 
 Run:
     pip install flask requests
     python app.py
 
 Open:
-    http://<server-ip>:5044/
+    http://<server-ip>:5053/
+
+Demo without machines: python simulate.py --live
 """
 
 import os
@@ -66,34 +86,28 @@ app = Flask(__name__)
 # =========================================================
 # CONFIG
 # =========================================================
-LINE_NAME = "Line 4"
+LINE_NAME = "Line 3"
 
 # Every machine runs a client reader (client_reader/ folder) that answers
 #     GET <url>?date=<date>   ->  {"exists": true, "rows": [...]}
 # fetch_from_pc() tries `date_style` first and falls back to the other format
-# (YYYY-MM-DD <-> YYYY_MM_DD); the Line 4 readers accept both anyway.
+# (YYYY-MM-DD <-> YYYY_MM_DD); the Line 3 readers accept both anyway.
 #
-# Per-machine options (all checked against Jul-Sep 2026 CSVs):
+# Per-machine options:
 #   index_base      "zero": 螺丝序号 starts at 0 (shown +1), "one": starts at 1
-#   label_prefix    position name: "S1-" -> S1-1 ...
-#   label_mode      "six": Six Screws machine. 螺絲序號 1/2 = left/right heat
-#                   sink, combined with 電批ID 1-6 -> positions 101-106 (L1-L6)
-#                   and 201-206 (R1-R6); 3-6 = upper screws U1-U4.
+#   label_prefix    position name: "S1-" -> S1-1 ..., "L" -> L1 ... L6
 #   exclude_screws  RAW CSV positions that are not real tightenings
 #   count_programs  keep only rows whose 程序號 is in this set (None = all)
 #   count_rounds    keep only rows whose 輪數 is in this set   (None = all)
-#   sn_fill_down    True: only a board's first row has PCB板SN (Cobots / Six Screws), so the
+#   sn_fill_down    True: only a board's first row has PCB板SN (Cobots), so the
 #                   SN is copied down. False: every row has its own SN (Screws).
 #
 # Unreadable board SNs ("ER,LON,23", "Disable", ...) are treated as unknown,
 # see is_valid_board_sn(). The rows still count for pass rate / bit life.
-# Line 4 machine IPs: replace the <...> placeholders with the real addresses
-# (ipconfig on each machine), then open
-#   http://<ip>:<port>/api/get_csv_by_date?date=<today>
-# from the dashboard PC before going live.
 PC_CONFIG = [
     {
-        # D:\MachineApp\vision\ScrewApp_*\...\CSVFile\YYYY-MM-DD\YYYY-MM-DD.csv, client_reader_L4screw1.py
+        # D:\MachineApp\vision\ScrewApp_*\...\CSVFile\YYYY-MM-DD\YYYY-MM-DD.csv, client_reader_L3screw1.py
+        # Drivers: 2 = S1-1..4 (+S1-13 on some boards), 4 = S1-5..8, 3 = S1-11..12
         "pc_key": "PC1",
         "display": "Screw1",
         "url": os.getenv("SCREW1_URL", "http://192.0.2.81:9001/api/get_csv_by_date"),
@@ -101,20 +115,16 @@ PC_CONFIG = [
         "date_style": "dash",
         "index_base": "zero",
         "label_prefix": "S1-",
-        # Raw CSV index (0-based). #4/#15 (程序號 1) and #11/#12 (程序號 4) run an
-        # angle-only program: torque always 0 and never NG, so they would
-        # inflate pass rate.
-        # #18 is NOT excluded: it appears on some days only and is a real
-        # torque check that can NG.
-        # NOTE: when a new board model runs, check /api/probe on that day
-        # before trusting this list for it.
-        "exclude_screws": {4, 11, 12, 15},
+        "kind": "screw",               # drawn as a screw gantry on the TV
+        # Raw 8, 9 = 程序號 5: positioning step (torque ~9, never NG).
+        "exclude_screws": {8, 9},
         "count_programs": None,
         "count_rounds": None,
         "sn_fill_down": False,
     },
     {
-        # Same folder layout as Screw1, client_reader_L4screw2.py
+        # Same folder layout as Screw1, client_reader_L3screw2.py
+        # Drivers: 2 = raw 0-7, 4 = raw 8-15
         "pc_key": "PC2",
         "display": "Screw2",
         "url": os.getenv("SCREW2_URL", "http://192.0.2.82:9001/api/get_csv_by_date"),
@@ -122,36 +132,132 @@ PC_CONFIG = [
         "date_style": "dash",
         "index_base": "zero",
         "label_prefix": "S2-",
-        # Raw CSV index (0-based). #0/#1/#5/#6 are angle-only (3 turns, torque 0,
-        # 0 NG). On Line 4 Screw2 程序號 0 is used by both angle-only and torque
-        # positions, so exclusion is by position, NOT by program
-        # (do not copy Line 3's count_programs {"1"} here).
-        "exclude_screws": {0, 1, 5, 6},
-        "count_programs": None,
+        "kind": "screw",
+        # Only 程序號 1 is a real tightening. 程序號 0 = positioning step on raw
+        # 0, 1, 5, 8, 9, 13 (never NG; torque 0 on driver 2 but ~18 on driver 4,
+        # so a "torque == 0" rule would miss 8, 9, 13). exclude_screws is the
+        # same list as a fallback if 程序號 is ever missing.
+        "exclude_screws": {0, 1, 5, 8, 9, 13},
+        "count_programs": {"1"},
         "count_rounds": None,
         "sn_fill_down": False,
     },
     {
-        # D:\MachineApp_Logs\ScrewResult\SixScrewProgram, client_reader_L4sixscrew.py
+        # D:\MachineApp_Logs\ScrewResult\Cobot1Program, client_reader_L3cobot1.py
         "pc_key": "PC3",
-        "display": "Six Screws",
-        "url": os.getenv("SIXSCREW_URL", "http://192.0.2.85:9101/api/get_csv_by_date"),
+        "display": "Cobot1",
+        "url": os.getenv("COBOT1_URL", "http://192.0.2.83:9101/api/get_csv_by_date"),
         "group": "B",
         "date_style": "underscore",
         "index_base": "one",
-        "label_mode": "six",
-        "label_prefix": "",
-        # All 16 positions measure torque; nothing to exclude.
+        "label_prefix": "L",           # left heat sink L1-L6
+        "kind": "cobot",               # drawn as a robot arm on the TV
         "exclude_screws": set(),
         "count_programs": None,
+        # Every screw is logged twice: 輪數 1 = pre-run (torque 0, never NG),
+        # 輪數 2 = the real tightening. Counting both would halve the NG rate.
+        "count_rounds": {"2"},
+        "sn_fill_down": True,
+    },
+    {
+        # D:\MachineApp_Logs\ScrewResult\Cobot2Program, client_reader_L3cobot2.py
+        "pc_key": "PC4",
+        "display": "Cobot2",
+        "url": os.getenv("COBOT2_URL", "http://192.0.2.84:9102/api/get_csv_by_date"),
+        "group": "B",
+        "date_style": "underscore",
+        "index_base": "one",
+        "label_prefix": "R",           # right heat sink R1-R6
+        "kind": "cobot",               # drawn as a robot arm on the TV
+        "exclude_screws": set(),
+        "count_programs": None,
+        "count_rounds": {"2"},         # same two-round logging as Cobot1
+        "sn_fill_down": True,
+    },
+    {
+        # D:\MachineApp_Logs\ScrewResult\Cobot3Program, client_reader_L3cobot3.py
+        "pc_key": "PC5",
+        "display": "Cobot3",
+        "url": os.getenv("COBOT3_URL", "http://192.0.2.85:9103/api/get_csv_by_date"),
+        "group": "B",
+        "date_style": "underscore",
+        "index_base": "one",
+        "label_prefix": "U",           # upper screws U1-U4
+        "kind": "cobot",               # drawn as a robot arm on the TV
+        "exclude_screws": set(),
+        "count_programs": None,
+        # Cobot3 has NO pre-run: every row is 輪數 1 and a real tightening.
+        # Do not copy the Cobot1/2 rule here.
         "count_rounds": None,
-        # Only the left heat sink's first row carries the board SN.
         "sn_fill_down": True,
     },
 ]
 
 PC_LABEL = {x["pc_key"]: x["display"] for x in PC_CONFIG}
 PC_BY_KEY = {x["pc_key"]: x for x in PC_CONFIG}
+
+# =========================================================
+# SCREW MAP: where each screw sits on the board (Line Status -> tap a machine)
+# =========================================================
+# One coordinate system for every station: a stylized dual-socket server
+# board, 765 x 634 units (illustrative layout, not a real product drawing).
+# The board itself is drawn by static/screwmap.js, so every station looks
+# the same.
+#
+#   stage   "socket"   = bare CPU sockets (Screw1, Screw2)
+#           "heatsink" = heat sinks installed (Cobot1-3)
+#   view    [x, y, w, h] part of the board shown for this machine
+#   screws  logical screw index -> (x, y, label side "l" | "r" | "t" | "b")
+#           The index is the same number as in the screw label (S1-12 = 12,
+#           L3 = 3). Positions not listed here are not drawn.
+# A machine without an entry here is not clickable on the Line Status page.
+SCREW_MAP = {
+    "PC1": {   # Screw1: socket bolster screws, connector block, one board screw
+        "stage": "socket",
+        "view": [-30, -30, 825, 694],
+        "screws": {
+            1: (135, 198, "l"), 4: (243, 198, "r"), 3: (135, 380, "l"), 2: (243, 380, "r"),
+            5: (521, 198, "l"), 8: (628, 198, "r"), 7: (521, 380, "l"), 6: (628, 380, "r"),
+            11: (580, 40, "l"), 12: (668, 14, "r"),
+            13: (318, 563, "r"),
+        },
+    },
+    "PC2": {   # Screw2: memory-side connectors above and below each socket
+        "stage": "socket",
+        "view": [-30, -30, 825, 694],
+        "screws": {
+            5: (81, 145, "l"), 4: (190, 120, "t"), 3: (298, 144, "t"),
+            7: (155, 433, "l"), 8: (223, 433, "r"),
+            13: (462, 141, "t"), 12: (571, 116, "t"), 11: (681, 141, "r"),
+            15: (540, 431, "l"), 16: (606, 431, "r"),
+        },
+    },
+    "PC3": {   # Cobot1: left heat sink, numbers as printed on the heat sink
+        "stage": "heatsink",
+        "view": [-70, 110, 500, 350],
+        "screws": {
+            3: (113, 204, "l"), 5: (253, 204, "r"), 1: (106, 295, "l"),
+            2: (270, 296, "r"), 6: (123, 376, "l"), 4: (261, 380, "r"),
+        },
+    },
+    "PC4": {   # Cobot2: right heat sink, same numbering
+        "stage": "heatsink",
+        "view": [316, 110, 500, 350],
+        "screws": {
+            3: (499, 204, "l"), 5: (639, 204, "r"), 1: (492, 295, "l"),
+            2: (656, 296, "r"), 6: (509, 376, "l"), 4: (647, 380, "r"),
+        },
+    },
+    "PC5": {   # Cobot3: four screws along the top edge, U1-U4 left to right
+        "stage": "heatsink",
+        "view": [-30, -40, 825, 330],
+        "screws": {1: (109, 58, "b"), 2: (246, 58, "b"), 3: (514, 58, "b"), 4: (664, 58, "b")},
+    },
+}
+# Colour bands for a screw's NG rate, the same for every machine (percent).
+# Upper limit of each band; the last band is everything above.
+SCREW_NG_BANDS = [1.0, 3.0, 5.0, 10.0]
+SCREW_HOURLY_MIN_TIGHTENS = 10   # an hour's NG % per screw needs this many tightens
 
 # Public dashboard fallback behavior (same approach as Line 3)
 PUBLIC_FALLBACK_DAYS = 2  # today -> yesterday -> day before yesterday
@@ -382,30 +488,12 @@ def compute_logical_index(raw_index: int, index_base: str) -> int:
 
 
 def display_screw_label(pc_key: str, logical_index: int) -> str:
-    pc = PC_BY_KEY.get(pc_key, {})
-    if pc.get("label_mode") == "six":
-        # 101-106 -> L1-L6, 201-206 -> R1-R6, 3-6 -> U1-U4
-        # (same naming as the repair station's screw_side_server.py)
-        if 101 <= logical_index <= 106:
-            return f"L{logical_index - 100}"
-        if 201 <= logical_index <= 206:
-            return f"R{logical_index - 200}"
-        if 3 <= logical_index <= 6:
-            return f"U{logical_index - 2}"
-        return f"X{logical_index}"
-    prefix = pc.get("label_prefix") or f"{pc_key}-"
+    prefix = PC_BY_KEY.get(pc_key, {}).get("label_prefix") or f"{pc_key}-"
     return f"{prefix}{logical_index}"
 
 
 def screw_sort_key(pc_key: str, logical_index: int) -> int:
-    """Display order. Six Screws: L1-L6, R1-R6, U1-U4. Others: by number."""
-    if PC_BY_KEY.get(pc_key, {}).get("label_mode") == "six":
-        if 101 <= logical_index <= 106:
-            return logical_index - 100          # 1-6
-        if 201 <= logical_index <= 206:
-            return logical_index - 200 + 6      # 7-12
-        if 3 <= logical_index <= 6:
-            return logical_index - 2 + 12       # 13-16
+    """Display order: by position number."""
     return logical_index
 
 
@@ -532,7 +620,7 @@ def fetch_from_pc(pc_key: str, url: str, dash_date: str, date_style: str = "dash
                 if no_data_messages:
                     # The API already answered the first date format with
                     # "file not found", so it is reachable. Some readers
-                    # (e.g. Line 5 Screw1/Screw2) reject the alternate format with
+                    # reject the alternate format with
                     # HTTP 400; that means "no file", not "machine offline".
                     no_data_messages.append(
                         payload.get("error") or f"HTTP {response.status_code}, date={sent_date}"
@@ -1145,12 +1233,12 @@ def api_dashboard_data():
 # =========================================================
 # PUBLIC FULL-COLOR LINE MONITOR
 # =========================================================
-PUBLIC_SNAPSHOT_FILE = BASE_DIR / "line4_public_last_good_status.json"
+PUBLIC_SNAPSHOT_FILE = BASE_DIR / "line3_public_last_good_status.json"
 _public_cache_lock = threading.Lock()
 _public_cache = {}
 
 # ---------------------------------------------------------
-# Bit-life prediction config (same rules as Line 3)
+# Bit-life prediction config
 # ---------------------------------------------------------
 # Every screwdriver (電批ID) is predicted separately: each driver has its own
 # bit that wears out and is replaced on its own schedule.
@@ -1170,88 +1258,82 @@ _public_cache = {}
 #               "2": ["2026-10-05 14:10", "2026-12-01 08:00"]},
 #   Every bit change: ADD the new time to that driver's list.
 #
-# Line 4 start point: bits were changed before this date without a record,
-# so older history would mix several bits into one trend line. Prediction
-# history therefore starts at the dashboard go-live date. Until a driver has
+# Start point: bit changes before go-live are usually not recorded, so
+# prediction history starts at the dashboard go-live date. Until a driver has
 # BIT_MIN_PRODUCTION_DAYS_FOR_PREDICTION production days it shows
 # "COLLECTING DATA"; NG-rate alerts (NG_THRESHOLDS) work from day one.
-# From now on, add an entry here every time a bit is replaced.
-# The per-driver times below are example values.
-DEFAULT_BIT_CHANGE_DATE = "2026-10-01"   # Line 4 dashboard go-live: set to the real day
+# From then on, add an entry every time a bit is replaced.
+# NOTE: after the first start these settings are copied to bit_changes.json
+# and the dashboard reads THAT file (no restart needed). Edit the file, not
+# this block. See "bit_changes.json" below.
+DEFAULT_BIT_CHANGE_DATE = "2026-10-01"   # dashboard go-live: set to the real day
 BIT_CHANGE_DATES = {
-    "PC1": {"default": DEFAULT_BIT_CHANGE_DATE,
-            "1": ["2026-08-17 21:37"],    # Inferred
-            "2": ["2026-06-15 15:00"],    # Inferred
-            "4": ["2026-09-04 12:07"]},   # Inferred                 # Screw1
-    "PC2": {"default": DEFAULT_BIT_CHANGE_DATE,
-            "1": ["2026-09-18 20:03"],    # Inferred
-            "3": ["2026-09-03 14:48"]},   # Inferred                 # Screw2
-    "PC3": {"default": DEFAULT_BIT_CHANGE_DATE,
-            "4": ["2026-06-24 02:20"]},   # Inferred                 # Six Screws
+    "PC1": {"default": DEFAULT_BIT_CHANGE_DATE},                     # Screw1
+    "PC2": {"default": DEFAULT_BIT_CHANGE_DATE},                     # Screw2
+    "PC3": {"default": DEFAULT_BIT_CHANGE_DATE},                     # Cobot1
+    "PC4": {"default": DEFAULT_BIT_CHANGE_DATE},                     # Cobot2
+    "PC5": {"default": DEFAULT_BIT_CHANGE_DATE},                     # Cobot3
 }
 
 # Display names for drivers (position names as shown on the dashboard).
-# Six Screws: driver n tightens L<n> and R<n>; drivers 4 and 6 also tighten
-# the upper screws (U2/U4 and U1/U3).
 DRIVER_LABELS = {
-    "PC1": {},
-    "PC2": {},
-    "PC3": {"1": "Driver 1 (L1, R1)", "2": "Driver 2 (L2, R2)", "3": "Driver 3 (L3, R3)",
-            "4": "Driver 4 (L4, R4, U2, U4)", "5": "Driver 5 (L5, R5)",
-            "6": "Driver 6 (L6, R6, U1, U3)"},
+    "PC1": {"2": "Driver 2 (S1-1~4, 13)", "4": "Driver 4 (S1-5~8)", "3": "Driver 3 (S1-11~12)"},
+    "PC2": {"2": "Driver 2 (S2-3~8)", "4": "Driver 4 (S2-11~16)"},
+    "PC3": {"1": "Driver (L1~L6)"},
+    "PC4": {"1": "Driver (R1~R6)"},
+    "PC5": {"1": "Driver (U1~U4)"},
 }
 
 # ---------------------------------------------------------
-# Line 4 NG-rate thresholds (percent), per machine and per driver
+# NG-rate thresholds (percent), per machine and per driver
 # ---------------------------------------------------------
-# Drivers can run at very different normal NG levels, so one shared
-# threshold either never fires on the good drivers or fires every day on the
-# high-baseline ones. Each driver is therefore judged against ITS OWN normal
-# level.
-#
-# How to derive them from your own production history (cleaned rows, same
-# exclude_screws / rework rules as this app):
+# Method: derive from a few months of production (rows cleaned with the same
+# PC_CONFIG rules as this app), each driver judged against ITS OWN normal level:
 #   baseline    = median of the driver's 3-production-day smoothed NG rate
 #   watch       = max(1.5, 2.5 x baseline)   rounded up to 0.5
 #   replacement = max(3.0, 4.0 x baseline)   rounded up to 0.5
-# If a driver's history is dominated by worn bits, its median is too high;
-# set its thresholds by hand instead.
 # "machine" = all drivers of that machine combined.
-# The values below are EXAMPLES; re-derive them for your line.
+# Drivers with a near-zero normal level (Cobot1/2) use (0.5, 1.0) instead of
+# the 1.5/3.0 floor; otherwise a 50x deterioration would go unreported.
+# The values below are EXAMPLES that fit the synthetic line in simulate.py.
 #
 #   (watch %, replacement %)
 NG_THRESHOLDS = {
     "PC1": {                       # Screw1
-        "machine": (9.0, 14.0),
-        "1": (13.0, 18.0),         # set by hand
-        "2": (1.5, 3.0),
-        "3": (5.0, 7.5),
-        "4": (1.5, 3.0),
+        "machine": (2.5, 4.0),
+        "2": (1.5, 3.0),           # S1-1..4, S1-13
+        "3": (6.5, 10.0),          # S1-11..12, high normal level
+        "4": (1.5, 3.0),           # S1-5..8
     },
     "PC2": {                       # Screw2
-        "machine": (5.5, 9.0),
-        "1": (2.0, 3.0),
-        "2": (5.0, 7.5),
-        "3": (2.5, 4.0),
-        "4": (8.0, 13.0),
+        "machine": (6.0, 10.0),
+        "2": (5.0, 8.0),           # S2-3..8
+        "4": (6.5, 10.0),          # S2-11..16
     },
-    "PC3": {                       # Six Screws
-        "machine": (1.5, 3.0),
-        "1": (1.5, 3.0),
-        "2": (1.5, 3.0),
-        "3": (1.5, 3.0),
-        "4": (2.5, 4.0),           # also tightens U2/U4
-        "5": (1.5, 3.0),
-        "6": (3.0, 4.5),           # also tightens U1/U3
+    "PC3": {                       # Cobot1
+        "machine": (0.5, 1.0),
+        "1": (0.5, 1.0),
+    },
+    "PC4": {                       # Cobot2
+        "machine": (0.5, 1.0),
+        "1": (0.5, 1.0),
+    },
+    "PC5": {                       # Cobot3
+        "machine": (4.0, 6.0),     # mostly 滑牙 (stripped)
+        "1": (4.0, 6.0),
     },
 }
+# Note: Screw1 driver 3 has a high NORMAL NG level. Its thresholds stop
+# daily false alarms, but such a baseline itself deserves a process review.
 
 # Real screwdrivers per machine. Rows from any other 電批ID still count for the
 # machine pass rate, but get no bit-life prediction row.
 BIT_DRIVERS = {
-    "PC1": {"1", "2", "3", "4"},
-    "PC2": {"1", "2", "3", "4"},
-    "PC3": {"1", "2", "3", "4", "5", "6"},
+    "PC1": {"2", "3", "4"},
+    "PC2": {"2", "4"},
+    "PC3": {"1"},
+    "PC4": {"1"},
+    "PC5": {"1"},
 }
 
 # Fallback for a machine/driver not listed above.
@@ -1280,10 +1362,10 @@ BIT_PREDICTION_ALERT_MIN_CONFIDENCE = 60
 # ---------------------------------------------------------
 # Planned bit replacement + fast failure detection
 # ---------------------------------------------------------
-# Why: in back-tests bits mostly failed suddenly, so the NG trend line could
-# rarely predict the failure. What did work:
-#   1. Replace on a screw count, which gave a lower overall NG rate than
-#      running each bit to failure.
+# Why: back-testing showed that bits mostly fail suddenly, so the NG trend
+# line alone often could not predict the failure. What did work:
+#   1. Replace on a screw count, chosen where the driver's NG-vs-bit-age
+#      curve starts to rise.
 #   2. Detect the failure within hours from the free-spin (空轉) rate of the
 #      last few hundred tightenings, compared with this bit's own normal level.
 #
@@ -1294,33 +1376,28 @@ BIT_PREDICTION_ALERT_MIN_CONFIDENCE = 60
 # Engineering Check when it is reached.
 #   Example: "PC2": {"default": 20000, "4": 25000},
 #
-# Goal used here: keep every driver's NG below a target by forcing a bit change
-# on a screw count (the smoothed-NG thresholds in NG_THRESHOLDS stay as they
-# are). Derive the counts from NG rate by bit age (screws since the bit change)
-# in your own history. Only drivers whose NG rises with bit age get a count;
-# drivers that stay below the target are not listed and keep the NG-trend
-# prediction and alerts. The values below are EXAMPLES.
+# Derive the counts from NG rate by bit age (screws since the bit change) in
+# your own history: put each value where the curve starts to rise, so Watch
+# (80 %) falls at the start of wear. The values below are EXAMPLES.
 BIT_REPLACE_AT_SCREWS = {
-    "PC1": {              # Screw1
-        "1": 6000,
-        "4": 35000,
+    "PC1": {                         # Screw1
+        "2": 45000,
+        "3": 14000,                  # high normal NG, wears fastest
+        "4": 55000,
     },
-    "PC2": {              # Screw2
-        "1": 10000,       # sudden breaks: mainly caught by BIT_SHORT_TERM_NG_LIMIT
-        "3": 5000,
-        "4": 25000,
-    },
-    "PC3": {              # Six Screws: change only when needed
-        "4": 35000,
-        "6": 35000,       # same job as driver 4 (L/R + upper screws)
-    },
+    "PC2": {"default": 18000},       # Screw2: short-lived bits, sudden breaks
+    # Cobots: no wear seen, so these are inspection reminders (a safe running
+    # count), not a measured life.
+    "PC3": {"default": 300000},      # Cobot1
+    "PC4": {"default": 300000},      # Cobot2
+    "PC5": {"default": 200000},      # Cobot3
 }
 BIT_REPLACE_WATCH_RATIO = 0.80
 
 # BIT_FAILURE_REASONS: NG reasons (English names from NG_MAP) that mean "the
 # bit no longer grips the screw". Machines not listed have no fast detection.
-# Line 4: OFF (same reason). Enable per machine, e.g. "PC1": {"Free-spin"}.
 BIT_FAILURE_REASONS = {
+    "PC2": {"Free-spin"},           # 空轉
 }
 # Baseline = this bit's own failure-reason rate over its tightenings
 # 300..3300 after install (clipped to MIN..MAX %; DEFAULT until then).
@@ -1342,25 +1419,18 @@ BIT_DRIFT_ADD = 2.0
 # NG reasons) over the last BIT_FAIL_WINDOW (300) tightenings of the current
 # bit; at or above the limit -> Engineering Check (inspect the bit).
 # Choose each limit by back-testing your own history: the lowest limit with
-# <= 1 false alarm per month in normal production. The window of 300
-# tightenings should cover roughly one production day per driver.
-# The values below are EXAMPLES; re-derive them for your line.
+# <= 1 false alarm per month in normal production. The values below are
+# EXAMPLES that fit simulate.py.
 #   (limit %)        = NG count in 300
 BIT_SHORT_TERM_NG_LIMIT = {
-    "PC1": {"1": 25.0,    # 75 / 300   high: NG_THRESHOLDS covers worn bits
-            "2": 4.7,     # 14 / 300
-            "3": 7.7,     # 23 / 300
-            "4": 4.3},    # 13 / 300
-    "PC2": {"1": 9.3,     # 28 / 300
-            "2": 7.7,     # 23 / 300
-            "3": 3.0,     #  9 / 300
-            "4": 8.0},    # 24 / 300
-    "PC3": {"1": 2.7,     #  8 / 300
-            "2": 2.3,     #  7 / 300
-            "3": 2.3,     #  7 / 300
-            "4": 3.7,     # 11 / 300
-            "5": 3.0,     #  9 / 300
-            "6": 4.0},    # 12 / 300
+    "PC1": {"2": 4.0,     # 12 / 300
+            "3": 10.0,    # 30 / 300
+            "4": 3.3},    # 10 / 300
+    "PC2": {"2": 9.0,     # 27 / 300   catches sudden breaks within hours
+            "4": 10.0},   # 30 / 300
+    "PC3": {"1": 1.0},    #  3 / 300
+    "PC4": {"1": 1.0},    #  3 / 300
+    "PC5": {"1": 5.0},    # 15 / 300
 }
 
 
@@ -1387,6 +1457,9 @@ _driver_day_cache = {}
 # Today's rows are reused for a few seconds, so one page refresh (machine
 # card + bit history + failure detection) asks each machine only once.
 LIVE_ROWS_TTL_SECONDS = 15
+# An offline machine is retried at most once per this many seconds.
+OFFLINE_RETRY_SECONDS = 60
+_offline_until = {}
 _live_rows_cache = {}
 _bit_baseline_cache = {}
 
@@ -1464,13 +1537,6 @@ def _public_normalize_rows(pc: dict, dash_date: str):
             continue
 
         logical_index = compute_logical_index(raw_index, index_base)
-        if pc.get("label_mode") == "six" and logical_index in (1, 2):
-            # Six Screws: 螺絲序號 1/2 = left/right heat sink; each has 6 screws
-            # told apart by 電批ID 1-6 -> 101-106 / 201-206.
-            drv = parse_int_safe(pick_field(row, COL_DRIVER_CANDIDATES))
-            if drv is None or not (1 <= drv <= 6):
-                continue
-            logical_index = logical_index * 100 + drv
 
         time_str = pick_field(row, COL_TIME_CANDIDATES)
         dtv = parse_datetime_safe(time_str, dash_date)
@@ -1533,12 +1599,31 @@ def _public_machine_rows_cached(pc: dict, dash_date: str):
         if hit is not None and time.time() - hit[0] < LIVE_ROWS_TTL_SECONDS:
             return hit[1]
 
+    # A machine that just failed to answer is not asked again for
+    # OFFLINE_RETRY_SECONDS: otherwise every page refresh waits for the
+    # request timeout once per machine AND per day it needs (bit history,
+    # yesterday, ...), and the page never finishes loading.
+    with _row_cache_lock:
+        off = _offline_until.get(pc["pc_key"])
+    if off and time.time() < off[0]:
+        return off[1]
+
     result = _public_normalize_rows(pc, dash_date)
+
+    with _row_cache_lock:
+        if result[1] == "connection_error":
+            _offline_until[pc["pc_key"]] = (time.time() + OFFLINE_RETRY_SECONDS, result)
+        else:
+            _offline_until.pop(pc["pc_key"], None)
 
     if is_live and result[1] in ("ok", "no_data"):
         with _row_cache_lock:
-            _live_rows_cache.clear()  # keeps only the newest machine-days
-            _live_rows_cache[cache_key] = (time.time(), result)
+            # Keep every machine's live day for the TTL (one page refresh asks
+            # each machine once), drop anything older.
+            now_ts = time.time()
+            for k in [k for k, v in _live_rows_cache.items() if now_ts - v[0] >= LIVE_ROWS_TTL_SECONDS]:
+                del _live_rows_cache[k]
+            _live_rows_cache[cache_key] = (now_ts, result)
 
     if not is_live and result[1] in ("ok", "no_data"):
         with _row_cache_lock:
@@ -1734,6 +1819,138 @@ def _earliest_bit_change_date(pc_key: str, as_of: str = None) -> str:
     dates = [_bit_change_date_for(pc_key, "", as_of)]  # default
     dates += [_bit_change_date_for(pc_key, drv, as_of) for drv in cfg if drv != "default"]
     return min(dates)
+
+
+# ---------------------------------------------------------
+# bit_changes.json: record bit changes WITHOUT restarting the dashboard
+# ---------------------------------------------------------
+# The first time the dashboard starts, BIT_CHANGE_DATES above is written to
+# bit_changes.json (next to app.py). From then on that file is the one that
+# counts: edit it, save, and the next page refresh (within 30 s) uses it.
+# No restart, and the history already loaded stays in memory.
+#
+#   {
+#     "default": "2026-10-01",
+#     "Screw2": {"2": ["2026-11-02 09:34"], "4": ["2026-11-05 14:20"]}
+#   }
+#
+# - Machines can be written as "Screw1" or "PC1"; driver IDs as "2".
+# - Every change: ADD the new time to that driver's list (keep the old ones).
+# - A typo (missing comma, bad date) does not break the page: the dashboard
+#   keeps the last good settings and shows the error on the Bit prediction tab
+#   and at /api/bit_changes.
+# - Delete the file to rebuild it from BIT_CHANGE_DATES in app.py.
+BIT_CHANGES_FILE = BASE_DIR / "bit_changes.json"
+_bit_changes_lock = threading.Lock()
+_bit_changes_state = {"mtime": None, "loaded_at": "", "error": "", "source": "app.py"}
+
+
+def _bit_changes_as_json() -> dict:
+    """Current BIT_CHANGE_DATES in the file format (machine display names)."""
+    out = {
+        "_how_to": [
+            "When a bit is changed: add \"YYYY-MM-DD HH:MM\" to that driver's list, then save.",
+            "The dashboard picks it up on the next refresh; no restart needed.",
+            "default = start of the bit history for drivers with no recorded change.",
+        ],
+        "default": DEFAULT_BIT_CHANGE_DATE,
+    }
+    for pc in PC_CONFIG:
+        cfg = BIT_CHANGE_DATES.get(pc["pc_key"]) or {}
+        if not isinstance(cfg, dict):
+            cfg = {"default": cfg}
+        entry = {}
+        if cfg.get("default") and cfg.get("default") != DEFAULT_BIT_CHANGE_DATE:
+            entry["default"] = cfg["default"]
+        for drv, value in cfg.items():
+            if drv != "default":
+                entry[str(drv)] = _bit_change_values(value)
+        out[pc["display"]] = entry
+    return out
+
+
+def _parse_bit_changes_json(obj) -> tuple:
+    """File content -> (default, BIT_CHANGE_DATES). Raises ValueError with a readable message."""
+    if not isinstance(obj, dict):
+        raise ValueError("the file must be one { ... } object")
+    default = str(obj.get("default") or DEFAULT_BIT_CHANGE_DATE)
+    _parse_bit_change(default)
+    names = {}
+    for pc in PC_CONFIG:
+        names[pc["pc_key"].lower()] = pc["pc_key"]
+        names[pc["display"].lower().replace(" ", "")] = pc["pc_key"]
+    cfg = {pc["pc_key"]: {"default": default} for pc in PC_CONFIG}
+    for name, drivers in obj.items():
+        if name.startswith("_") or name == "default":
+            continue
+        key = names.get(str(name).lower().replace(" ", ""))
+        if not key:
+            raise ValueError(f'unknown machine "{name}" (use one of: '
+                             + ", ".join(pc["display"] for pc in PC_CONFIG) + ")")
+        if not isinstance(drivers, dict):
+            raise ValueError(f'"{name}" must be {{ "driver id": ["YYYY-MM-DD HH:MM", ...] }}')
+        for drv, value in drivers.items():
+            if str(drv).startswith("_"):
+                continue
+            if str(drv) == "default":
+                _parse_bit_change(value)
+                cfg[key]["default"] = str(value)
+                continue
+            values = [str(v) for v in _bit_change_values(value)]
+            for v in values:
+                try:
+                    d, _t = _parse_bit_change(v)
+                    datetime.strptime(d, "%Y-%m-%d")
+                except ValueError as exc:
+                    raise ValueError(f"{name} driver {drv}: {exc}")
+            cfg[key][str(drv)] = values
+    return default, cfg
+
+
+def reload_bit_changes(force: bool = False):
+    """Load bit_changes.json if it changed since the last look (cheap: one stat)."""
+    global DEFAULT_BIT_CHANGE_DATE, BIT_CHANGE_DATES
+    path = BIT_CHANGES_FILE
+    if not path:            # replay / back-test scripts switch this off
+        return
+    with _bit_changes_lock:
+        try:
+            mtime = path.stat().st_mtime
+        except FileNotFoundError:
+            try:
+                text = json.dumps(_bit_changes_as_json(), ensure_ascii=False, indent=2)
+                # one line per driver: "2": ["2026-11-02 09:34", "2026-12-01 08:00"]
+                text = re.sub(r'\[\s*((?:"[^"]*",?\s*)*)\]',
+                              lambda m: "[" + ", ".join(re.findall(r'"[^"]*"', m.group(1))) + "]", text)
+                path.write_text(text, encoding="utf-8")
+                mtime = path.stat().st_mtime
+                app.logger.info("Created %s from BIT_CHANGE_DATES in app.py", path.name)
+            except Exception as exc:
+                _bit_changes_state["error"] = f"Unable to create {path.name}: {exc}"
+                return
+        if not force and mtime == _bit_changes_state["mtime"]:
+            return
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8-sig"))
+            default, cfg = _parse_bit_changes_json(obj)
+        except Exception as exc:
+            _bit_changes_state.update(
+                mtime=mtime,
+                error=f"{path.name} has an error, still using the previous bit changes: {exc}")
+            app.logger.error(_bit_changes_state["error"])
+            return
+        DEFAULT_BIT_CHANGE_DATE, BIT_CHANGE_DATES = default, cfg
+        _bit_changes_state.update(mtime=mtime, error="", source=path.name,
+                                  loaded_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        app.logger.info("Loaded bit changes from %s", path.name)
+
+
+@app.before_request
+def _hot_reload_bit_changes():
+    reload_bit_changes()
+
+
+reload_bit_changes()
 
 
 def _bit_alert_thresholds(pc_key: str = "", driver_id=None) -> dict:
@@ -2519,13 +2736,518 @@ def _save_public_snapshot(payload: dict):
         app.logger.exception("Unable to save public dashboard snapshot")
 
 
+# =========================================================
+# PRODUCTION: shifts, boards, UPH, run rate and stops
+# =========================================================
+# Used by the Line Status TV (current shift) and the Engineering tab
+# (events + per-shift table). All figures come from the same tightening rows
+# as the pass rates (_public_machine_rows_cached), so nothing extra is read
+# from the machines.
+#
+# Production day runs 07:00 -> 07:00 (Shift 1 -> 2 -> 3). Shift 3 rows sit in
+# the NEXT calendar day's CSV; that is handled here.
+SHIFTS = [
+    {"no": 1, "name": "Shift 1", "start": "07:00", "end": "15:30"},
+    {"no": 2, "name": "Shift 2", "start": "15:30", "end": "24:00"},
+    {"no": 3, "name": "Shift 3", "start": "00:00", "end": "07:00"},
+]
+PRODUCTION_DAY_START = "07:00"
+# Official breaks.
+# Break time is not planned time, and a stop inside a break is not lost time.
+BREAK_WINDOWS = [("11:30", "12:00"), ("19:30", "20:00")]
+UPH_TARGET = 30            # boards per planned hour (example)
+STOP_GAP_MIN = 10          # no tightening for this long = a stop
+BOARD_GAP_MIN = 5          # same board SN again after this pause = a new visit (rework)
+STATION_UPH_WINDOW_MIN = 60
+HOURLY_NG_MIN_TIGHTENS = 30   # hourly NG % is only shown/judged with this many tightens
+HOURLY_NG_EVENT_MIN_NG = 3    # an "NG above watch" event needs at least this many NG screws in the hour
+# Order of the stations along the conveyor (drawn left to right on the TV).
+# The line's output is counted at the last station that has data.
+LINE_FLOW = ["PC1", "PC2", "PC3", "PC4", "PC5"]
+OUTPUT_PC = "PC5"
+STATUS_LOG_FILE = BASE_DIR / "line3_status_log.json"
+STATUS_LOG_MAX = 500
+
+
+def _hm(s: str) -> int:
+    h, m = s.split(":")
+    return int(h) * 60 + int(m)
+
+
+def production_day_of(now: datetime) -> date:
+    return (now - timedelta(minutes=_hm(PRODUCTION_DAY_START))).date()
+
+
+def shift_windows(pday: date) -> list:
+    """The production day's shifts as datetimes: [{no, name, start, end}]."""
+    day0 = datetime.combine(pday, datetime.min.time())
+    day_start = _hm(PRODUCTION_DAY_START)
+    out = []
+    for s in SHIFTS:
+        a, b = _hm(s["start"]), _hm(s["end"])
+        base = day0 + timedelta(days=1) if a < day_start else day0
+        start = base + timedelta(minutes=a)
+        end = base + timedelta(minutes=b)
+        if end <= start:
+            end += timedelta(days=1)
+        out.append({"no": s["no"], "name": s["name"], "start": start, "end": end,
+                    "label": f"{s['start']}–{'00:00' if s['end'] == '24:00' else s['end']}"})
+    return out
+
+
+def _break_spans(t0: datetime, t1: datetime) -> list:
+    spans = []
+    d = t0.date() - timedelta(days=1)
+    while d <= t1.date():
+        d0 = datetime.combine(d, datetime.min.time())
+        for a, b in BREAK_WINDOWS:
+            s, e = d0 + timedelta(minutes=_hm(a)), d0 + timedelta(minutes=_hm(b))
+            if s < t1 and e > t0:
+                spans.append((s, e))
+        d += timedelta(days=1)
+    return spans
+
+
+def _break_minutes(t0: datetime, t1: datetime) -> float:
+    if t1 <= t0:
+        return 0.0
+    return sum(max(0.0, (min(t1, e) - max(t0, s)).total_seconds() / 60)
+               for s, e in _break_spans(t0, t1))
+
+
+def _planned_minutes(t0: datetime, t1: datetime) -> float:
+    if t1 <= t0:
+        return 0.0
+    return (t1 - t0).total_seconds() / 60 - _break_minutes(t0, t1)
+
+
+def _station_rows(pc: dict, t0: datetime, t1: datetime, now: datetime):
+    """
+    One station's tightening rows in [t0, t1), sorted, as
+    (time, board SN, is_ok). Reads every calendar-day CSV the span touches,
+    but never a day after `now`. state: ok / no_data / connection_error.
+    """
+    out, states = [], []
+    d = t0.date()
+    last = min((t1 - timedelta(microseconds=1)).date(), now.date())
+    while d <= last:
+        rows, state, _ = _public_machine_rows_cached(pc, d.strftime("%Y-%m-%d"))
+        states.append(state)
+        for r in rows:
+            s = r.get("_dt")
+            if not s:
+                continue
+            try:
+                t = datetime.fromisoformat(s)
+            except ValueError:
+                continue
+            if t0 <= t < t1 and t <= now:
+                out.append((t, r.get("_board_sn") or "", bool(r["_is_ok"])))
+        d += timedelta(days=1)
+    out.sort(key=lambda x: x[0])
+    if "ok" in states:
+        state = "ok"
+    elif states and all(s == "connection_error" for s in states):
+        state = "connection_error"
+    else:
+        state = "no_data"
+    return out, state
+
+
+def _board_visits(rows: list) -> list:
+    """
+    Start time of every board visit. A new visit starts when the board SN
+    changes, or when the same SN comes back after BOARD_GAP_MIN (rework:
+    counted again on purpose). Counting SN *changes* (not rows) matters:
+    every screw of a board is one row.
+    """
+    starts, prev_sn, prev_t = [], None, None
+    gap = timedelta(minutes=BOARD_GAP_MIN)
+    for t, sn, _ok in rows:
+        if prev_t is None or sn != prev_sn or (t - prev_t) >= gap:
+            starts.append(t)
+        prev_sn, prev_t = sn, t
+    return starts
+
+
+def _stops(times: list, t0: datetime, t1: datetime) -> list:
+    """
+    Gaps of STOP_GAP_MIN or more between tightenings inside [t0, t1).
+    The shift start and `t1` count as boundaries, so idle time at the start
+    of a shift (or right up to now) is a stop too. `lost` = gap minus break.
+    """
+    pts = [t0] + [t for t in times if t0 <= t < t1] + [t1]
+    out = []
+    for a, b in zip(pts, pts[1:]):
+        gap = (b - a).total_seconds() / 60
+        if gap < STOP_GAP_MIN:
+            continue
+        brk = _break_minutes(a, b)
+        out.append({"start": a, "end": b, "minutes": round(gap, 1),
+                    "break_minutes": round(brk, 1), "lost": round(max(0.0, gap - brk), 1),
+                    "at_start": a == t0, "open": b == t1})
+    return out
+
+
+def _fmt_t(t: datetime) -> str:
+    return t.strftime("%H:%M")
+
+
+def _shift_metrics(win: dict, now: datetime, out_rows: list, visits: list,
+                   station_rows: dict) -> dict:
+    s0, s1 = win["start"], win["end"]
+    e = min(now, s1)
+    started = now > s0
+    done = now >= s1
+    planned_full = _planned_minutes(s0, s1)
+    planned = _planned_minutes(s0, e) if started else 0.0
+    stops = _stops([r[0] for r in out_rows], s0, e) if started else []
+    stop_min = sum(x["lost"] for x in stops)
+    running = max(0.0, planned - stop_min)
+    boards = sum(1 for t in visits if s0 <= t < e)
+    actual = boards / (planned / 60) if planned >= 5 else None
+    run_rate = boards / (running / 60) if running >= 5 else None
+    target_now = UPH_TARGET * planned / 60
+    target_shift = UPH_TARGET * planned_full / 60
+    remaining = max(0.0, planned_full - planned)
+    projected = boards + (actual or 0) * remaining / 60 if started else None
+
+    # clock hours of the shift
+    hours = []
+    h = s0.replace(minute=0, second=0, microsecond=0)
+    while h < s1:
+        a, b = max(h, s0), min(h + timedelta(hours=1), s1)
+        state = "future" if now <= a else ("now" if now < b else "done")
+        pm = _planned_minutes(a, b)
+        bb = min(b, now)
+        item = {
+            "hour": h.strftime("%H:00"), "start": _fmt_t(a), "end": _fmt_t(b),
+            "start_at": a.strftime("%Y-%m-%d %H:%M"),
+            "state": state, "planned_minutes": round(pm, 1),
+            "break_minutes": round(_break_minutes(a, b), 1),
+            "target": round(UPH_TARGET * pm / 60, 1),
+            "boards": None if state == "future" else sum(1 for t in visits if a <= t < bb),
+            "ng": {},
+        }
+        if state != "future":
+            for key, rows in station_rows.items():
+                part = [r for r in rows if a <= r[0] < bb]
+                n = len(part)
+                ng = sum(1 for r in part if not r[2])
+                item["ng"][key] = {"tightens": n, "ng": ng,
+                                   "ng_rate": round(ng / n * 100, 2) if n >= HOURLY_NG_MIN_TIGHTENS else None}
+        hours.append(item)
+        h += timedelta(hours=1)
+
+    return {
+        "no": win["no"], "name": win["name"], "label": win["label"],
+        "start": win["start"].strftime("%Y-%m-%d %H:%M"),
+        "end": win["end"].strftime("%Y-%m-%d %H:%M"),
+        "started": started, "done": done,
+        "elapsed_ratio": round(min(1.0, max(0.0, (e - s0).total_seconds() / (s1 - s0).total_seconds())), 4) if started else 0.0,
+        "breaks": [{"start": _fmt_t(max(a, s0)), "end": _fmt_t(min(b, s1)),
+                    "from": round((max(a, s0) - s0).total_seconds() / (s1 - s0).total_seconds(), 4),
+                    "to": round((min(b, s1) - s0).total_seconds() / (s1 - s0).total_seconds(), 4)}
+                   for a, b in _break_spans(s0, s1)],
+        "planned_minutes": round(planned, 1),
+        "planned_minutes_full": round(planned_full, 1),
+        "stop_minutes": round(stop_min, 1),
+        "stop_count": len(stops),
+        "running_minutes": round(running, 1),
+        "running_pct": round(running / planned * 100, 1) if planned >= 5 else None,
+        "boards": boards,
+        "actual_uph": round(actual, 1) if actual is not None else None,
+        "run_rate": round(run_rate, 1) if run_rate is not None else None,
+        "target_uph": UPH_TARGET,
+        "target_by_now": round(target_now),
+        "target_shift": round(target_shift),
+        "vs_target": boards - round(target_now),
+        "projected_boards": round(projected) if projected is not None else None,
+        "hours": hours,
+        "_stops": stops,
+    }
+
+
+def build_production(now: datetime, shift_no: int = None) -> dict:
+    """Production-day block for the Line Status page."""
+    pday = production_day_of(now)
+    wins = shift_windows(pday)
+    day0, day1 = wins[0]["start"], wins[-1]["end"]
+    flow = [k for k in LINE_FLOW if k in PC_BY_KEY] + [k for k in PC_BY_KEY if k not in LINE_FLOW]
+
+    rows_by_pc, state_by_pc = {}, {}
+
+    def work(key):
+        return key, _station_rows(PC_BY_KEY[key], day0, day1, now)
+
+    with ThreadPoolExecutor(max_workers=max(1, len(flow))) as pool:
+        for key, (rows, state) in pool.map(work, flow):
+            rows_by_pc[key], state_by_pc[key] = rows, state
+
+    # Output station: OUTPUT_PC, or the last station along the line with data.
+    candidates = [OUTPUT_PC] + [k for k in reversed(flow) if k != OUTPUT_PC]
+    out_pc = next((k for k in candidates if k in rows_by_pc and rows_by_pc[k]), None)
+    out_rows = rows_by_pc.get(out_pc, []) if out_pc else []
+    out_visits = _board_visits(out_rows)
+
+    current = next((w for w in wins if w["start"] <= now < w["end"]), None)
+    if shift_no:
+        shown = next((w for w in wins if w["no"] == shift_no), current or wins[0])
+    else:
+        shown = current or wins[0]
+    metrics = _shift_metrics(shown, now, out_rows, out_visits, rows_by_pc)
+    metrics.pop("_stops", None)
+
+    # per-station figures for the production day so far
+    w60 = now - timedelta(minutes=STATION_UPH_WINDOW_MIN)
+    stations = []
+    tot_n = tot_ng = 0
+    for key in flow:
+        rows = rows_by_pc[key]
+        n = len(rows)
+        ng = sum(1 for r in rows if not r[2])
+        visits = _board_visits(rows)
+        tot_n += n
+        tot_ng += ng
+        last = rows[-1][0] if rows else None
+        stations.append({
+            "pc_key": key, "machine": PC_BY_KEY[key]["display"],
+            "kind": PC_BY_KEY[key].get("kind", "screw"),
+            "source_state": state_by_pc[key],
+            "tightens": n, "ng": ng,
+            "pass_rate": round((n - ng) / n * 100, 2) if n else None,
+            "ng_rate": round(ng / n * 100, 2) if n else None,
+            "boards": len(visits),
+            "uph_60": sum(1 for t in visits if w60 <= t <= now),
+            "last_tighten": last.strftime("%H:%M") if last else "",
+            "idle_minutes": round((now - last).total_seconds() / 60) if last else None,
+            "is_output": key == out_pc,
+            "screw_map": key in SCREW_MAP,
+        })
+
+    # previous production day: line pass rate for the "vs yesterday" delta
+    prev_wins = shift_windows(pday - timedelta(days=1))
+    p0, p1 = prev_wins[0]["start"], prev_wins[-1]["end"]
+    pn = png = 0
+    with ThreadPoolExecutor(max_workers=max(1, len(flow))) as pool:
+        prev = list(pool.map(lambda k: _station_rows(PC_BY_KEY[k], p0, p1, now)[0], flow))
+    for rows in prev:
+        pn += len(rows)
+        png += sum(1 for r in rows if not r[2])
+    line_pass = round((tot_n - tot_ng) / tot_n * 100, 2) if tot_n else None
+    prev_pass = round((pn - png) / pn * 100, 2) if pn else None
+
+    return {
+        "now": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "production_day": pday.strftime("%Y-%m-%d"),
+        "production_day_label": f"{pday.strftime('%Y-%m-%d')} {PRODUCTION_DAY_START} to "
+                                f"{(pday + timedelta(days=1)).strftime('%Y-%m-%d')} {PRODUCTION_DAY_START}",
+        "shifts": [{"no": w["no"], "name": w["name"], "label": w["label"],
+                    "state": "done" if now >= w["end"] else ("now" if now >= w["start"] else "future")}
+                   for w in wins],
+        "current_shift_no": current["no"] if current else None,
+        "shift": metrics,
+        "output_station": out_pc,
+        "output_machine": PC_BY_KEY[out_pc]["display"] if out_pc else "",
+        "line": {"tightens": tot_n, "ng": tot_ng, "pass_rate": line_pass,
+                 "prev_pass_rate": prev_pass,
+                 "delta_vs_prev": round(line_pass - prev_pass, 2) if line_pass is not None and prev_pass is not None else None},
+        "stations": stations,
+        "settings": {"uph_target": UPH_TARGET, "stop_gap_min": STOP_GAP_MIN,
+                     "breaks": [f"{a}–{b}" for a, b in BREAK_WINDOWS],
+                     "line_flow": flow},
+    }
+
+
+# ---------------------------------------------------------
+# Status log: when did a machine or a bit change state? (live only)
+# ---------------------------------------------------------
+_status_log_lock = threading.Lock()
+
+
+def _load_status_log() -> dict:
+    try:
+        if STATUS_LOG_FILE.exists():
+            obj = json.loads(STATUS_LOG_FILE.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return obj
+    except Exception:
+        pass
+    return {"last": {}, "events": []}
+
+
+def _record_status_changes(machines: list):
+    """Append an event whenever a machine level or a bit alarm changes."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _status_log_lock:
+        log = _load_status_log()
+        last = log.setdefault("last", {})
+        events = log.setdefault("events", [])
+        changed = False
+        for m in machines:
+            key = m.get("pc_key")
+            if m.get("is_snapshot"):
+                continue
+            lv = m.get("level")
+            old = last.get(key)
+            if old != lv:
+                if old is not None:
+                    events.append({"time": now, "type": "status", "pc_key": key,
+                                   "machine": m.get("machine"), "from": old, "to": lv,
+                                   "text": f"{m.get('machine')}: {old} → {lv}"
+                                           + (f" ({m['alert_reasons'][0]})" if m.get("alert_reasons") else "")})
+                last[key] = lv
+                changed = True
+            for d in (m.get("bit_health") or {}).get("drivers", []):
+                sig = d.get("failure_signal") or {}
+                flag_key = f"{key}:{d.get('driver_id')}"
+                state = "failed" if sig.get("failed") else ("short_term" if sig.get("short_term_alarm") else "")
+                old = last.get(flag_key, "")
+                if state != old:
+                    if state:
+                        if state == "failed":
+                            txt = (f"{m.get('machine')} {d.get('driver_label')}: "
+                                   f"{'/'.join(sig.get('reasons') or [])} {sig.get('recent_rate')}% over the last "
+                                   f"{sig.get('recent_window')} screws (normal {sig.get('baseline_rate')}%). Bit failed.")
+                        else:
+                            txt = (f"{m.get('machine')} {d.get('driver_label')}: NG {sig.get('short_term_rate')}% over the last "
+                                   f"{sig.get('short_term_window')} screws (limit {sig.get('short_term_limit')}%).")
+                        events.append({"time": now, "type": "bit_failure", "pc_key": key,
+                                       "machine": m.get("machine"), "text": txt})
+                    last[flag_key] = state
+                    changed = True
+        if changed:
+            log["events"] = events[-STATUS_LOG_MAX:]
+            try:
+                STATUS_LOG_FILE.write_text(json.dumps(log, ensure_ascii=False, indent=1), encoding="utf-8")
+            except Exception:
+                app.logger.exception("Unable to save the status log")
+
+
+def build_line_events(now: datetime) -> dict:
+    """
+    Everything that happened on one production day, for the Engineering tab:
+    shift starts, stops (break / no production), hours with NG above the
+    machine's watch threshold, bit changes, and the live status log.
+    Also one summary row per shift.
+    """
+    pday = production_day_of(now)
+    wins = shift_windows(pday)
+    day0, day1 = wins[0]["start"], wins[-1]["end"]
+    flow = [k for k in LINE_FLOW if k in PC_BY_KEY] + [k for k in PC_BY_KEY if k not in LINE_FLOW]
+    rows_by_pc = {}
+    with ThreadPoolExecutor(max_workers=max(1, len(flow))) as pool:
+        for key, (rows, _state) in pool.map(lambda k: (k, _station_rows(PC_BY_KEY[k], day0, day1, now)), flow):
+            rows_by_pc[key] = rows
+    candidates = [OUTPUT_PC] + [k for k in reversed(flow) if k != OUTPUT_PC]
+    out_pc = next((k for k in candidates if rows_by_pc.get(k)), None)
+    out_rows = rows_by_pc.get(out_pc, []) if out_pc else []
+    visits = _board_visits(out_rows)
+
+    events, shifts = [], []
+    for w in wins:
+        if now <= w["start"]:
+            continue
+        m = _shift_metrics(w, now, out_rows, visits, rows_by_pc)
+        first = next((r[0] for r in out_rows if w["start"] <= r[0] < w["end"]), None)
+        late = int((first - w["start"]).total_seconds() // 60) if first else None
+        events.append({"time": w["start"].strftime("%Y-%m-%d %H:%M"), "type": "shift",
+                       "text": f"{w['name']} started" + (
+                           f"; first board at {_fmt_t(first)} ({late} min after the start)" if first else
+                           "; no board yet")})
+        for st in m["_stops"]:
+            mins = round(st["minutes"])
+            if st["break_minutes"] >= 1:
+                over = round(st["lost"])
+                kind = "Break" + (f", +{over} min over" if over >= 1 else "")
+            else:
+                kind = "No production"
+            end_txt = "now" if st["open"] and not m["done"] else _fmt_t(st["end"])
+            events.append({"time": st["start"].strftime("%Y-%m-%d %H:%M"), "type": "stop",
+                           "minutes": mins, "lost": st["lost"],
+                           "text": f"{kind}: {_fmt_t(st['start'])}–{end_txt} ({mins} min, {round(st['lost'])} min lost)"})
+        for h in m["hours"]:
+            if h["state"] == "future":
+                continue
+            for key, x in h["ng"].items():
+                if x["ng_rate"] is None or x["ng"] < HOURLY_NG_EVENT_MIN_NG:
+                    continue
+                watch, repl = ng_thresholds(key)
+                if x["ng_rate"] >= watch:
+                    lvl = "replacement" if x["ng_rate"] >= repl else "watch"
+                    events.append({"time": h["start_at"], "type": "ng", "pc_key": key,
+                                   "text": f"{PC_LABEL[key]} NG {x['ng_rate']:.1f}% in the {h['hour']} hour "
+                                           f"({x['ng']} of {x['tightens']}; {lvl} level {watch if lvl == 'watch' else repl:g}%)"})
+        shifts.append({k: v for k, v in m.items() if k not in ("_stops", "hours")})
+
+    # bit changes recorded in BIT_CHANGE_DATES during this production day
+    for key, drivers in BIT_CHANGE_DATES.items():
+        for drv, value in (drivers or {}).items():
+            if drv == "default":
+                continue
+            for v in _bit_change_values(value):
+                d, t = _parse_bit_change(v)
+                try:
+                    when = datetime.strptime(f"{d} {(t or '00:00')[:5]}", "%Y-%m-%d %H:%M")
+                except ValueError:
+                    continue
+                if day0 <= when < min(day1, now + timedelta(seconds=1)):
+                    events.append({"time": when.strftime("%Y-%m-%d %H:%M"), "type": "bit_change", "pc_key": key,
+                                   "text": f"{PC_LABEL.get(key, key)} {_driver_label(key, drv)}: bit changed"})
+
+    # live status log
+    for e in _load_status_log().get("events", []):
+        try:
+            t = datetime.strptime(e["time"], "%Y-%m-%d %H:%M:%S")
+        except (KeyError, ValueError):
+            continue
+        if day0 <= t < day1 and t <= now:
+            events.append({**e, "time": t.strftime("%Y-%m-%d %H:%M")})
+
+    events.sort(key=lambda x: x["time"])
+    return {
+        "production_day": pday.strftime("%Y-%m-%d"),
+        "now": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "output_machine": PC_LABEL.get(out_pc, "") if out_pc else "",
+        "settings": {"uph_target": UPH_TARGET, "stop_gap_min": STOP_GAP_MIN,
+                     "breaks": [f"{a}–{b}" for a, b in BREAK_WINDOWS]},
+        "shifts": shifts,
+        "events": events,
+    }
+
+
+def resolve_now(raw_date: str = None, raw_time: str = None) -> datetime:
+    """
+    The moment the page is showing.
+      no date            -> now
+      ?date=today        -> now
+      ?date=past day     -> end of that production day (07:00 next morning)
+      ?date=..&time=HH:MM -> that moment (replay / review)
+    """
+    real = datetime.now()
+    if not raw_date:
+        return real
+    d = datetime.strptime(normalize_to_dash_date(raw_date), "%Y-%m-%d").date()
+    if raw_time:
+        m = _RE_CLOCK_ONLY.match(raw_time.strip())
+        if not m:
+            raise ValueError("time must be HH:MM")
+        return datetime.combine(d, datetime.min.time()) + timedelta(
+            hours=int(m.group(1)), minutes=int(m.group(2)), seconds=int(m.group(3) or 0))
+    if d >= real.date():
+        return real
+    return datetime.combine(d + timedelta(days=1), datetime.min.time()) + timedelta(
+        minutes=_hm(PRODUCTION_DAY_START)) - timedelta(seconds=1)
+
+
 # Red "ACTION REQUIRED" only for bit replacement or a dead machine API.
 # "attention" (inspect) gets its own, softer line-level message.
 ACTION_LEVELS = {"critical", "offline"}
 CHECK_LEVELS = {"attention"}
 
 
-def build_public_line_status(dash_date: str) -> dict:
+def build_public_line_status(dash_date: str, now: datetime = None, shift_no: int = None,
+                             live: bool = True) -> dict:
     snapshot = _load_public_snapshot()
     snapshot_by_pc = {
         m.get("pc_key"): m for m in (snapshot or {}).get("machines", [])
@@ -2600,8 +3322,20 @@ def build_public_line_status(dash_date: str) -> dict:
     else:
         overall = "NO RECENT PRODUCTION DATA — WAITING FOR THE NEXT VALID JSON"
 
+    try:
+        production = build_production(now or datetime.now(), shift_no)
+    except Exception:
+        app.logger.exception("Unable to build the production block")
+        production = None
+    if live:
+        _record_status_changes(machines)
+
     payload = {
         "date": dash_date, "overall_status": overall,
+        "production": production,
+        "bit_changes": {"source": _bit_changes_state["source"],
+                        "loaded_at": _bit_changes_state["loaded_at"],
+                        "error": _bit_changes_state["error"]},
         "action_required_count": action_count, "machines": machines,
         "latest_production_summary": latest,
         "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -2714,127 +3448,189 @@ def api_probe():
     })
 
 
-# One entry per physical screw position, keyed by _logical_index
-# (see _public_normalize_rows): 101-106 = left HS drivers 1-6,
-# 201-206 = right HS drivers 1-6, 3-6 = the four upper screws.
-# Insertion order = display order on the Six-Screw Torque tab.
-SIX_SCREW_POSITION_LABELS = {}
-for _d in range(1, 7):
-    SIX_SCREW_POSITION_LABELS[100 + _d] = {
-        "group": "Left HS", "name": f"L{_d}",
-        "label": f"L{_d} — Left HS, Driver {_d}"}
-for _d in range(1, 7):
-    SIX_SCREW_POSITION_LABELS[200 + _d] = {
-        "group": "Right HS", "name": f"R{_d}",
-        "label": f"R{_d} — Right HS, Driver {_d}"}
-for _u, (_pos, _drv) in enumerate([(3, 6), (4, 4), (5, 6), (6, 4)], start=1):
-    SIX_SCREW_POSITION_LABELS[_pos] = {
-        "group": "Upper 4", "name": f"U{_u}",
-        "label": f"U{_u} — Upper Screw {_u} (CSV 螺絲序號 {_pos}, Driver {_drv})"}
-
-
-def calculate_six_screw_torque_detail(requested_date: str) -> dict:
-    """Return per-position torque statistics for the Line 4 Six Screws machine."""
-    pc = PC_BY_KEY["PC3"] if "PC_BY_KEY" in globals() else next(
-        x for x in PC_CONFIG if x["pc_key"] == "PC3"
-    )
-
-    fallback = _public_machine_with_fallback(pc, requested_date)
-    display_date = fallback.get("display_date", requested_date)
-
-    if fallback.get("source_state") in {"connection_error", "no_data"}:
-        return {
-            "exists": False,
-            "requested_date": requested_date,
-            "display_date": display_date,
-            "is_historical": False,
-            "points": [],
-            "message": fallback.get("error") or "No Six-Screw production data available.",
-        }
-
-    rows, state, error = _public_machine_rows_cached(pc, display_date)
-    if state != "ok":
-        return {
-            "exists": False,
-            "requested_date": requested_date,
-            "display_date": display_date,
-            "is_historical": bool(fallback.get("is_historical")),
-            "points": [],
-            "message": error or "Unable to load Six-Screw torque data.",
-        }
-
-    # Same cleaned rows as every other page (rework re-hits already removed).
-    # Rows are already split per position (each left/right driver is its own
-    # position), so every point below is one physical screw.
-    # Torque stats use OK records only; NG records are counted in ng/ng_rate.
-    by_position = {position: [] for position in SIX_SCREW_POSITION_LABELS}
-    tightens = {position: 0 for position in SIX_SCREW_POSITION_LABELS}
-    ngs = {position: 0 for position in SIX_SCREW_POSITION_LABELS}
-    for row in rows:
-        position = row["_logical_index"]
-        if position not in by_position:
-            continue
-        tightens[position] += 1
-        if not row["_is_ok"]:
-            ngs[position] += 1
-            continue  # NG torque (e.g. stripped ~0) would drag avg/min down
-        if row["_torque"] is not None:
-            by_position[position].append(float(row["_torque"]))
-
-    points = []
-    for position, meta in SIX_SCREW_POSITION_LABELS.items():
-        values = by_position[position]
-        total = tightens[position]
-        points.append({
-            "position": position,
-            "name": meta["name"],
-            "group": meta["group"],
-            "label": meta["label"],
-            "avg_torque": round(sum(values) / len(values), 4) if values else None,
-            "min_torque": round(min(values), 4) if values else None,
-            "max_torque": round(max(values), 4) if values else None,
-            "sample_count": len(values),
-            "tighten_total": total,
-            "ng": ngs[position],
-            "ng_rate": round(ngs[position] / total * 100.0, 3) if total else None,
-        })
-
-    return {
-        "exists": any(point["sample_count"] > 0 for point in points),
-        "requested_date": requested_date,
-        "display_date": display_date,
-        "is_historical": bool(fallback.get("is_historical")),
-        "days_old": int(fallback.get("days_old", 0) or 0),
-        "machine": pc.get("display", "Six Screws"),
-        "points": points,
-        "message": "",
-    }
-
-
-@app.get("/api/six_screw_torque_detail")
-def api_six_screw_torque_detail():
-    raw_date = request.args.get("date") or date.today().strftime("%Y-%m-%d")
-    try:
-        dash_date = normalize_to_dash_date(raw_date)
-        return jsonify(calculate_six_screw_torque_detail(dash_date))
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    except Exception as exc:
-        app.logger.exception("Unable to build Six-Screw torque detail")
-        return jsonify({"error": f"Unable to build torque detail: {exc}"}), 500
-
-
 @app.route("/api/public_line_status")
 def api_public_line_status():
     raw = request.args.get("date") or date.today().strftime("%Y-%m-%d")
+    raw_time = request.args.get("time") or ""
+    shift = request.args.get("shift") or ""
     try:
         dash_date = normalize_to_dash_date(raw)
-        return jsonify(build_public_line_status(dash_date))
+        now = resolve_now(dash_date, raw_time)
+        live = not raw_time and dash_date == date.today().strftime("%Y-%m-%d")
+        return jsonify(build_public_line_status(
+            dash_date, now=now, shift_no=int(shift) if shift.isdigit() else None, live=live))
     except Exception as exc:
         app.logger.exception("Unable to build public line status")
         snap = _load_public_snapshot()
         if snap:
             return jsonify(snap)
+        return jsonify({"error": str(exc)}), 500
+
+
+def _station_full_rows(pc: dict, t0: datetime, t1: datetime, now: datetime):
+    """
+    Like _station_rows, but keeps every field of the normalized rows
+    (screw index, reason, torque, driver). Same filtering, same cache.
+    Returns (rows sorted by time, state); each row gets "_t" (datetime).
+    """
+    out, states = [], []
+    d = t0.date()
+    last = min((t1 - timedelta(microseconds=1)).date(), now.date())
+    while d <= last:
+        rows, state, _ = _public_machine_rows_cached(pc, d.strftime("%Y-%m-%d"))
+        states.append(state)
+        for r in rows:
+            s = r.get("_dt")
+            if not s:
+                continue
+            try:
+                t = datetime.fromisoformat(s)
+            except ValueError:
+                continue
+            if t0 <= t < t1 and t <= now:
+                out.append({**r, "_t": t})
+        d += timedelta(days=1)
+    out.sort(key=lambda x: x["_t"])
+    if "ok" in states:
+        state = "ok"
+    elif states and all(s == "connection_error" for s in states):
+        state = "connection_error"
+    else:
+        state = "no_data"
+    return out, state
+
+
+def build_screw_map(pc_key: str, now: datetime) -> dict:
+    """
+    NG per screw position for one machine, for the Line Status zoom-in view.
+    Same window as the station cards on the Line Status page: the production
+    day that `now` falls in, from 07:00 up to `now`.
+    """
+    pc = PC_BY_KEY[pc_key]
+    smap = SCREW_MAP[pc_key]
+    pday = production_day_of(now)
+    wins = shift_windows(pday)
+    day0, day1 = wins[0]["start"], wins[-1]["end"]
+    end = min(now, day1)
+    rows, state = _station_full_rows(pc, day0, day1, now)
+
+    # clock hours of the production day up to now
+    hours = []
+    h = day0.replace(minute=0, second=0, microsecond=0)
+    while h < end:
+        hours.append(h)
+        h += timedelta(hours=1)
+
+    per = defaultdict(lambda: {"n": 0, "ng": 0, "torques": [], "reasons": Counter(),
+                               "drivers": Counter(), "hour_n": Counter(), "hour_ng": Counter()})
+    for r in rows:
+        b = per[r["_logical_index"]]
+        b["n"] += 1
+        hk = r["_t"].replace(minute=0, second=0, microsecond=0)
+        b["hour_n"][hk] += 1
+        if r.get("_torque") is not None:
+            b["torques"].append(r["_torque"])
+        if r.get("_driver"):
+            b["drivers"][r["_driver"]] += 1
+        if not r["_is_ok"]:
+            b["ng"] += 1
+            b["hour_ng"][hk] += 1
+            b["reasons"][r.get("_reason_en") or "Unknown"] += 1
+
+    total_n = len(rows)
+    total_ng = sum(1 for r in rows if not r["_is_ok"])
+
+    def screw_item(idx, pos):
+        b = per.get(idx)
+        n = b["n"] if b else 0
+        ng = b["ng"] if b else 0
+        drv = b["drivers"].most_common(1)[0][0] if b and b["drivers"] else ""
+        t = b["torques"] if b else []
+        hourly = []
+        for hk in hours:
+            hn = b["hour_n"][hk] if b else 0
+            hng = b["hour_ng"][hk] if b else 0
+            hourly.append({"tightens": hn, "ng": hng,
+                           "ng_rate": round(hng / hn * 100, 2) if hn >= SCREW_HOURLY_MIN_TIGHTENS else None})
+        return {
+            "index": idx,
+            "label": display_screw_label(pc_key, idx),
+            "x": pos[0] if pos else None, "y": pos[1] if pos else None,
+            "side": pos[2] if pos and len(pos) > 2 else "",
+            "tightens": n, "ng": ng,
+            "ng_rate": round(ng / n * 100, 2) if n else None,
+            "share_of_ng": round(ng / total_ng * 100, 1) if total_ng else None,
+            "avg_torque": round(sum(t) / len(t), 3) if t else None,
+            "driver": drv,
+            "driver_label": _driver_label(pc_key, drv) if drv else "",
+            "reasons": [{"reason": k, "count": v} for k, v in (b["reasons"].most_common() if b else [])],
+            "hourly": hourly,
+        }
+
+    screws = [screw_item(i, pos) for i, pos in smap["screws"].items()]
+    # Rows at a position that has no place on the drawing: reported so a
+    # missing SCREW_MAP entry is noticed, never silently dropped.
+    unmapped = [screw_item(i, None) for i in sorted(per) if i not in smap["screws"]]
+
+    return {
+        "pc_key": pc_key, "machine": pc["display"], "kind": pc.get("kind", "screw"),
+        "stage": smap["stage"], "view": smap["view"], "board": {"w": 765, "h": 634},
+        "bands": SCREW_NG_BANDS,
+        "source_state": state,
+        "now": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "window": {"production_day": pday.strftime("%Y-%m-%d"),
+                   "from": day0.strftime("%Y-%m-%d %H:%M"), "to": end.strftime("%Y-%m-%d %H:%M"),
+                   "label": f"{day0.strftime('%H:%M')}–{end.strftime('%H:%M')}"},
+        "hours": [x.strftime("%H:00") for x in hours],
+        "totals": {"tightens": total_n, "ng": total_ng,
+                   "ng_rate": round(total_ng / total_n * 100, 2) if total_n else None},
+        "screws": screws,
+        "unmapped": unmapped,
+    }
+
+
+@app.route("/api/screw_map")
+def api_screw_map():
+    """
+    NG per screw position for one machine (Line Status -> tap a machine).
+    Example: /api/screw_map?pc=PC1
+             /api/screw_map?pc=PC1&date=2026-12-03&time=14:30   (review)
+    """
+    pc_key = (request.args.get("pc") or "").strip().upper()
+    if pc_key not in SCREW_MAP or pc_key not in PC_BY_KEY:
+        return jsonify({"error": f"pc must be one of {', '.join(k for k in SCREW_MAP if k in PC_BY_KEY)}"}), 400
+    try:
+        now = resolve_now(request.args.get("date") or "", request.args.get("time") or "")
+        return jsonify(build_screw_map(pc_key, now))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        app.logger.exception("Unable to build the screw map")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/bit_changes")
+def api_bit_changes():
+    """What the dashboard is using right now. /api/bit_changes?reload=1 re-reads the file."""
+    reload_bit_changes(force=request.args.get("reload") == "1")
+    return jsonify({**_bit_changes_state, "file": str(BIT_CHANGES_FILE or ""),
+                    "default": DEFAULT_BIT_CHANGE_DATE, "bit_change_dates": BIT_CHANGE_DATES})
+
+
+@app.route("/api/line_events")
+def api_line_events():
+    """
+    Production-day events and per-shift summary for the Engineering tab.
+    Example: /api/line_events?date=2026-11-03   (whole production day)
+             /api/line_events?date=2026-11-03&time=14:30
+    """
+    try:
+        now = resolve_now(request.args.get("date") or "", request.args.get("time") or "")
+        return jsonify(build_line_events(now))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        app.logger.exception("Unable to build line events")
         return jsonify({"error": str(exc)}), 500
 
 
@@ -2855,15 +3651,15 @@ def public_line_display():
     static_dir = BASE_DIR / "static"
     asset_version = int(max(
         (static_dir / name).stat().st_mtime
-        for name in ("dashboard.css", "dashboard.js")
+        for name in ("dashboard.css", "dashboard.js", "scene.js", "screwmap.js")
     ))
     return render_template("line_display.html", asset_version=asset_version,
-                           line_name=LINE_NAME, machine_count=len(PC_CONFIG))
+                           line_name=LINE_NAME, machine_count=len(PC_CONFIG),
+                           machine_names=[PC_BY_KEY[k]["display"] for k in LINE_FLOW if k in PC_BY_KEY])
 
 if __name__ == "__main__":
     # Pre-load bit-prediction history so the first page load is fast.
     threading.Thread(target=_warm_up_bit_history, daemon=True).start()
-    # Line 4 = 5044, Line 5 = 5045. If two dashboards run on the same PC, give
-    # each its own port: set DASHBOARD_PORT=<port> before starting.
-    port = int(os.environ.get("DASHBOARD_PORT", "5044"))
+    # To run a second dashboard on the same PC: set DASHBOARD_PORT=5056.
+    port = int(os.environ.get("DASHBOARD_PORT", "5053"))
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)

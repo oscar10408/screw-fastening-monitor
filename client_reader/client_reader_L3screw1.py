@@ -1,11 +1,11 @@
-# client_reader_L4screw2.py  —  Line 4 Screw2 CSV reader (runs on <Screw2 IP>)
+# client_reader_L3screw1.py  —  Line 3 Screw1 CSV reader (runs on <Screw1 IP>)
 #
-# Serves the machine's daily screw CSV to the Line 4 dashboard (app.py):
+# Serves the machine's daily screw CSV to the Line 3 dashboard (app.py):
 #     GET /api/get_csv_by_date?date=2026-10-01     (also 2026_10_01, 2026/10/01, 20261001)
 #     GET /health
 #     GET /api/list_dates                           (which daily files exist, in which software folder)
 #
-# Based on the original client_reader.py on Screw2. Same URL and JSON format, so
+# Based on the original client_reader.py on Screw1. Same URL and JSON format, so
 # the dashboard needs no change. What is different:
 #   1. History survives a software update. The machine software lives in
 #      D:\MachineApp\vision\ScrewApp_YYYYMMDD\...; a new version creates a new folder
@@ -31,8 +31,8 @@
 #   Machine  PC_NAME  IP            PORT  CSV location
 #   Screw1   PC1      <Screw1 IP>  9001  D:\MachineApp\vision\ScrewApp_YYYYMMDD\...
 #   Screw2   PC2      <Screw2 IP>  9001  D:\MachineApp\vision\ScrewApp_YYYYMMDD\Machine_Test\bin\Debug\CSVFile\YYYY-MM-DD\YYYY-MM-DD.csv
-PC_NAME = "PC2"                         # Screw2
-TOP_PARENT = "D:\\MachineApp\\vision\\"           # folder that holds the software folders (Line 4)
+PC_NAME = "PC1"                         # Screw1
+TOP_PARENT = "D:\\MachineApp\\vision\\"           # folder that holds the software folders
 TOP_PREFIX = "ScrewApp_"       # + YYYYMMDD
 CSV_REL = r"Machine_Test\bin\Debug\CSVFile"
 PORT = 9001
