@@ -1,11 +1,11 @@
-# client_reader_L4sixscrew.py  —  Line 4 Six Screws CSV reader (runs on <Six Screws IP>)
+# client_reader_L3cobot2.py  —  Line 3 Cobot2 CSV reader (runs on <Cobot2 IP>)
 #
-# Serves the machine's daily screw CSV to the Line 4 dashboard (app.py):
+# Serves the machine's daily screw CSV to the Line 3 dashboard (app.py):
 #     GET /api/get_csv_by_date?date=2026-10-01     (also 2026_10_01, 2026/10/01, 20261001)
 #     GET /health
 #     GET /api/list_dates                           (which daily files exist)
 #
-# Based on the original Line 4 six-screw reader and the Line 3 cobot reader. Same URL and JSON format, so the
+# Based on the original client_reader.py. Same URL and JSON format, so the
 # dashboard needs no change. What is different:
 #   1. debug=False. debug=True on host 0.0.0.0 exposes the Werkzeug debugger
 #      to the whole network (anyone can run Python on this PC) and starts the
@@ -19,17 +19,21 @@
 #      writes to 2026_07_02_1.csv (header "SN" instead of "PCB板SN"). Those
 #      rows are renamed to the main header, merged with 2026_07_02.csv and
 #      sorted by 時間, so each row still follows its own board's SN row.
-#      (Line 3 Cobot3 2026_07_02: main file 12 rows, _1 file 700 rows = most of
+#      (Cobot3 2026_07_02: main file 12 rows, _1 file 700 rows = most of
 #      that day.) Merged file names are listed in "csv_files".
-#   5. Settings are in one block below (the .bat files do not set environment
+#   5. Fixed: the original CSV_DIR was r"`D:\...版`" (backticks inside the
+#      string), so the path never existed and every day returned "file not found".
+#   6. Settings are in one block below (the .bat files do not set environment
 #      variables, so in practice the defaults are what runs).
 #
 # ====== CONFIG: change these 4 lines per machine ======
 #   Machine  PC_NAME  IP            PORT  CSV_DIR (D:\MachineApp_Logs\ScrewResult\...)
-#   Six Screws   PC3      <Six Screws IP>  9101  SixScrewProgram
-PC_NAME = "PC3"                                                   # Six Screws
-CSV_DIR = r"D:\MachineApp_Logs\ScrewResult\SixScrewProgram"           # no ` quotes around the path
-PORT = 9101
+#   Cobot1   PC3      <Cobot1 IP>  9101  Cobot1Program
+#   Cobot2   PC4      <Cobot2 IP>  9102  Cobot2Program
+#   Cobot3   PC5      <Cobot3 IP>  9103  Cobot3Program
+PC_NAME = "PC4"                                                   # Cobot2
+CSV_DIR = r"D:\MachineApp_Logs\ScrewResult\Cobot2Program"    # no ` quotes around the path
+PORT = 9102
 FILENAME_TEMPLATE = "{date}.csv"                                  # {date} = 2026_10_01
 # =======================================================
 

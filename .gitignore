@@ -7,4 +7,6 @@ logs/
 *.csv
 sim_data/
 *_last_good_status.json
-line4_backtest.csv
+line*_backtest.csv
+/bit_changes.json
+*_status_log.json

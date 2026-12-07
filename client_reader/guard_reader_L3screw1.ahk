@@ -4,16 +4,16 @@ SetWorkingDir A_ScriptDir
 Persistent
 
 ; ==========================================================
-; guard_reader_L4screw2.ahk  —  keeps the Line 4 Screw2 CSV reader alive
-; (runs on <Screw2 IP>, same folder as client_reader_L4screw2.py)
+; guard_reader_L3screw1.ahk  —  keeps the Line 3 Screw1 CSV reader alive
+; (runs on <Screw1 IP>, same folder as client_reader_L3screw1.py)
 ;
-; Replaces start_reader_L4screw2.bat:
+; Replaces start_reader_L3screw1.bat:
 ;   - Reader runs in a HIDDEN window, so nobody can close it by accident
 ;     (and nobody can click in the console and freeze it with QuickEdit).
 ;   - Process watchdog: if python is gone (closed / killed / crashed),
 ;     it is started again within ~2 s.
-;   - Reader output -> logs\client_reader_L4screw2.log
-;     Every start/restart -> logs\guard_client_reader_L4screw2.log (with time and reason)
+;   - Reader output -> logs\client_reader_L3screw1.log
+;     Every start/restart -> logs\guard_client_reader_L3screw1.log (with time and reason)
 ;
 ; Tray icon menu: open logs / restart reader now / stop reader and exit guard.
 ; Ctrl+Alt+Q: stop the reader and exit this guard (asks first).
@@ -21,7 +21,7 @@ Persistent
 ; ==========================================================
 
 ; ==================== CONFIG ====================
-global ReaderName      := "client_reader_L4screw2"
+global ReaderName      := "client_reader_L3screw1"
 global ReaderScript    := A_ScriptDir "\" ReaderName ".py"
 global PythonExe       := "python"          ; or full path, e.g. "C:\Python312\python.exe"
 global ReaderPort      := 9001

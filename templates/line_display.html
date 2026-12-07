@@ -3,39 +3,93 @@
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{{ line_name }} Pass Rate Monitor</title>
+<title>{{ line_name }} Line Monitor</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}?v={{ asset_version }}"/>
 </head>
-<body>
-<div class="page">
-  <div class="top-accent"></div>
-  <header class="header">
-    <div>
-      <div class="title">{{ line_name }} Pass Rate Monitor</div>
-      <div class="subtitle">Screw1 · Screw2 · Six Screws — fasten pass rate &amp; screw-bit health</div>
-    </div>
-    <div class="clock"><div class="clock-time" id="clockTime">--:--:--</div><div class="clock-date" id="clockDate"></div></div>
+<body class="tv-mode">
+<!-- ================= Line status (TV, drawn at 1920x1080 and scaled to the screen) ================= -->
+<section class="view-panel active" id="lineView">
+ <div class="tv" id="tv">
+  <header class="tv-head glass">
+   <div class="mark"><i>{{ line_name.replace('Line','L').replace(' ','') }}</i></div>
+   <h1>{{ line_name }} fastening cell<small id="pdLabel">Production day —</small></h1>
+   <div class="shift" id="shiftPills"></div>
+   <div class="sync" id="sync"><i></i><span>Connecting…</span></div>
+   <nav class="tabs">
+    <button class="tabbtn active" data-view="lineView" onclick="switchView('lineView',this)">Line status</button>
+    <button class="tabbtn" data-view="methodView" onclick="switchView('methodView',this)">Bit prediction</button>
+    <button class="tabbtn" data-view="engView" onclick="switchView('engView',this)">Engineering</button>
+   </nav>
+   <button class="clock" id="clockTime" onclick="toggleTimePicker()" title="Show the line at another time">--:--</button>
+   <div class="tpick glass" id="timePicker" hidden>
+    <label>Date<input type="date" id="tpDate"></label>
+    <label>Time<input type="time" id="tpTime"></label>
+    <div class="tp-btns"><button class="go" onclick="applyTimePicker()">Show</button><button onclick="setReview(null,null)">Back to live</button></div>
+    <p>Returns to live by itself after 10 min. Leave Time empty to see the whole day.</p>
+   </div>
   </header>
 
-  <nav class="tabbar">
-    <button class="tabbtn active" data-view="lineView" onclick="switchView('lineView',this)">Line Status</button>
-    <button class="tabbtn" data-view="methodView" onclick="switchView('methodView',this)">Bit Prediction Method</button>
-    <button class="tabbtn" data-view="torqueView" onclick="switchView('torqueView',this)">Six-Screw Torque Detail</button>
-    <button class="tabbtn" data-view="engView" onclick="switchView('engView',this)">Engineering Analysis</button>
-  </nav>
+  <div class="left">
+   <div class="k glass" id="kPass"></div>
+   <div class="k glass" id="kUph"></div>
+   <div class="k glass" id="kRun"></div>
+   <div class="k glass" id="kBits"></div>
+  </div>
 
-  <!-- ================= Line status ================= -->
-  <section class="view-panel active" id="lineView">
-    <div class="snapshot-banner" id="snapshotBanner"></div>
-    <div class="overall" id="overallStatus">LOADING…</div>
-    <div class="machine-grid" id="machineGrid"></div>
-    <div class="section-title">Screw Bit Health</div>
-    <div class="machine-grid bit-grid" id="bitGrid"></div>
-    <div id="latestProduction"></div>
-  </section>
+  <div class="scene glass">
+   <h2>Line status<small id="overallStatus">Loading…</small></h2>
+   <div class="legend"><span><i style="background:var(--ok)"></i>Normal</span><span><i style="background:var(--watch)"></i>Watch</span><span><i style="background:var(--check)"></i>Check</span><span><i style="background:var(--act)"></i>Act now</span><span><i style="background:var(--off)"></i>No data</span></div>
+   <div class="stage" id="stage"></div>
+  </div>
+
+  <div class="right glass">
+   <h2>Predictive maintenance<small>from screw count and NG rate of each bit</small></h2>
+   <div class="pm-list" id="pmList"></div>
+   <div class="rec" id="pmNote"></div>
+  </div>
+
+  <div class="bottom">
+   <div class="tl glass" id="progress"></div>
+   <div class="th glass" id="hourly"></div>
+  </div>
+
+  <!-- Inside one machine: NG per screw position (static/screwmap.js). Shown after the zoom-in. -->
+  <div class="inside" id="inside" aria-hidden="true">
+   <header class="in-head glass">
+    <button class="in-back" onclick="closeInside()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>Line status</button>
+    <h1 id="inTitle">—<small id="inSub"></small></h1>
+    <span class="in-window" id="inWindow"></span>
+    <div class="in-toggle" role="group" aria-label="Value shown">
+     <button id="inRate" class="on" onclick="setInsideMetric('rate')">NG rate</button>
+     <button id="inCount" onclick="setInsideMetric('count')">NG count</button>
+    </div>
+   </header>
+   <section class="in-board glass">
+    <div class="in-bh"><h2>Screw positions<small>Tap a screw for details</small></h2><div class="in-legend" id="inLegend"></div></div>
+    <div class="in-stage" id="inStage"></div>
+   </section>
+   <aside class="in-side glass" id="inSide"></aside>
+  </div>
+ </div>
+</section>
+
+<div class="page" id="docPage">
+  <header class="topbar glass">
+   <div class="mark"><i>{{ line_name.replace('Line','L').replace(' ','') }}</i></div>
+   <div><div class="title">{{ line_name }} fastening cell</div><div class="subtitle">{{ machine_names|join(' · ') }}</div></div>
+   <nav class="tabs">
+    <button class="tabbtn" data-view="lineView" onclick="switchView('lineView',this)">Line status</button>
+    <button class="tabbtn" data-view="methodView" onclick="switchView('methodView',this)">Bit prediction</button>
+    <button class="tabbtn" data-view="engView" onclick="switchView('engView',this)">Engineering</button>
+   </nav>
+   <div class="clock"><div class="clock-time" id="clockTime2">--:--</div><div class="clock-date" id="clockDate"></div></div>
+  </header>
+  <div class="snapshot-banner" id="snapshotBanner"></div>
 
   <!-- ================= Bit prediction method ================= -->
   <section class="view-panel" id="methodView">
+    <div class="section-title">All screw bits<small>Tap a driver to see how its prediction is made</small></div>
+    <div class="machine-grid bit-grid" id="bitGrid"></div>
     <div class="explanation-page">
       <div class="explanation-hero">
         <div class="explanation-title">How the bit-life prediction works</div>
@@ -102,17 +156,6 @@
     </div>
   </section>
 
-  <!-- ================= Six-Screw torque detail ================= -->
-  <section class="view-panel" id="torqueView">
-    <div class="torque-detail-card">
-      <div class="torque-detail-head">
-        <div><div class="torque-detail-title">Six-Screw Torque Detail</div><div class="torque-detail-sub" id="torqueDetailSub">Loading torque values…</div></div>
-        <button class="tabbtn" onclick="loadTorqueDetail()">Refresh Torque</button>
-      </div>
-      <div id="torqueDetailContent"></div>
-    </div>
-  </section>
-
   <!-- ================= Engineering analysis ================= -->
   <section class="view-panel" id="engView">
     <div class="eng-toolbar">
@@ -126,6 +169,19 @@
       </div>
     </div>
     <div class="eng-warning" id="engWarning"></div>
+
+    <div class="eng-card">
+      <div class="eng-card-head"><div><div class="eng-card-title">Shifts</div>
+        <div class="eng-card-sub" id="engShiftSub">Planned time excludes official breaks. A stop is no tightening for 10 min or more at the output station.</div></div></div>
+      <div id="engShifts"></div>
+    </div>
+
+    <div class="eng-card">
+      <div class="eng-card-head"><div><div class="eng-card-title">Production events</div>
+        <div class="eng-card-sub">Stops, hours above the NG watch level, bit changes, status changes and bit alarms.</div></div>
+        <div class="machine-picker" id="engEventFilter"></div></div>
+      <div id="engEvents"></div>
+    </div>
 
     <div class="eng-card">
       <div class="eng-card-title">Daily KPIs</div>
@@ -185,6 +241,8 @@
     <span>{{ line_name }} · {{ machine_count }} machines · auto-refresh every 30 s</span>
   </footer>
 </div>
+<script src="{{ url_for('static', filename='scene.js') }}?v={{ asset_version }}"></script>
 <script src="{{ url_for('static', filename='dashboard.js') }}?v={{ asset_version }}"></script>
+<script src="{{ url_for('static', filename='screwmap.js') }}?v={{ asset_version }}"></script>
 </body>
 </html>

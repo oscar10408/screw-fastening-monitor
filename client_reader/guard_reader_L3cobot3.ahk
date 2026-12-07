@@ -4,16 +4,16 @@ SetWorkingDir A_ScriptDir
 Persistent
 
 ; ==========================================================
-; guard_reader_L4sixscrew.ahk  —  keeps the Line 4 Six Screws CSV reader alive
-; (runs on <Six Screws IP>, same folder as client_reader_L4sixscrew.py)
+; guard_reader_L3cobot3.ahk  —  keeps the Line 3 Cobot3 CSV reader alive
+; (runs on <Cobot3 IP>, same folder as client_reader_L3cobot3.py)
 ;
-; Replaces start_reader_L4sixscrew.bat:
+; Replaces start_reader_L3cobot3.bat:
 ;   - Reader runs in a HIDDEN window, so nobody can close it by accident
 ;     (and nobody can click in the console and freeze it with QuickEdit).
 ;   - Process watchdog: if python is gone (closed / killed / crashed),
 ;     it is started again within ~2 s.
-;   - Reader output -> logs\client_reader_L4sixscrew.log
-;     Every start/restart -> logs\guard_client_reader_L4sixscrew.log (with time and reason)
+;   - Reader output -> logs\client_reader_L3cobot3.log
+;     Every start/restart -> logs\guard_client_reader_L3cobot3.log (with time and reason)
 ;
 ; Tray icon menu: open logs / restart reader now / stop reader and exit guard.
 ; Ctrl+Alt+Q: stop the reader and exit this guard (asks first).
@@ -21,10 +21,10 @@ Persistent
 ; ==========================================================
 
 ; ==================== CONFIG ====================
-global ReaderName      := "client_reader_L4sixscrew"
+global ReaderName      := "client_reader_L3cobot3"
 global ReaderScript    := A_ScriptDir "\" ReaderName ".py"
 global PythonExe       := "python"          ; or full path, e.g. "C:\Python312\python.exe"
-global ReaderPort      := 9101
+global ReaderPort      := 9103
 
 global ProcessCheckMs  := 2000              ; how often to check that python is running
 global MinRestartGapMs := 10000             ; never start twice within this time
