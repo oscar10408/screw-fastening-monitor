@@ -4,7 +4,7 @@ A smart-factory dashboard for an automated screw-fastening line: two screw gantr
 
 > Built for and deployed on a production line. All data in this repo is **synthetic**: IPs, paths, serial numbers, the board layout and all thresholds are placeholders or examples.
 
-![Line status](docs/line.png)
+![Line status](docs/line-status.png)
 
 ## Why
 
@@ -51,7 +51,7 @@ Review mode: add `?date=2026-11-20&time=14:30` to the URL to see the TV exactly 
 - **Data cleaning**: removes positioning steps and cobot pre-run rounds, removes rework re-hits, repairs rows broken by barcode-scanner failures, merges split log files after a software restart, and treats unreadable serial numbers as unknown boards
 - **Resilient**: falls back to earlier days when there is no production, keeps a last-good snapshot if a machine goes offline, and its readers handle locked or half-written files. Bit changes are recorded in `bit_changes.json` and picked up without a restart
 
-![NG heatmap](docs/heatmap.png)
+![NG heatmap](docs/ng-heatmap.png)
 
 *Screw1 NG rate by position and hour (simulated data). The hottest rows (S1-5 to S1-8) are all tightened by Driver 4, the driver whose bit is past its planned screw count and is flagged "Check now" on the Line Status page.*
 
